@@ -698,7 +698,9 @@ std::vector<H5ADDimensionStatistics> HDF5_AD_Loader::estimateDimensionStatistics
 
 std::vector<H5ADDimensionStatistics> HDF5_AD_Loader::analyzeDimensionStatistics(const bool fullScan, const std::function<void(double)>& progress) const
 {
-	const auto [rowCount, columnCount] = getMatrixShape();
+	const auto matrixShape = getMatrixShape();
+	const auto rowCount = matrixShape.first;
+	const auto columnCount = matrixShape.second;
 	if (!_file || rowCount == 0 || columnCount == 0 || columnCount > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()))
 		return {};
 	constexpr std::uint64_t maximumSampledRows = 512;
