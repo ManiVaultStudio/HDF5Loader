@@ -1215,7 +1215,9 @@ bool HDF5_AD_Loader::load(const H5ADImportOptions& options)
 		return false;
 	try
 	{
-		const auto [matrixRows, matrixColumns] = getMatrixShape();
+		const auto matrixShape = getMatrixShape();
+		const auto matrixRows = matrixShape.first;
+		const auto matrixColumns = matrixShape.second;
 		const auto sparseMatrixInfo = getSparseMatrixInfo();
 		auto importBenchmark = std::shared_ptr<H5AD::ImportBenchmarkData>();
 		if (!options.importBenchmarkFilePath.isEmpty())
