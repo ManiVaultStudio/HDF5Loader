@@ -11,6 +11,9 @@
         ]
         },
         {
+          "name": "biovault-bfloat16"
+        },
+        {
           "name": "vcpkg-cmake",
           "host": true
         },
@@ -21,9 +24,5 @@
         {
           "name": "mv-core"
         }
-    ],
-    "builtin-baseline": "94a541197763a4f449a1b91478df48c0584a6256",
-    "overrides": [
-        { "name": "hdf5", "version": "2.2.0#0" }
     ]
 }

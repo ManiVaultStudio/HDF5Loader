@@ -22,5 +22,6 @@ add_library(${H510XPROJECT} SHARED ${H510X_SOURCES} ${SHARED_SOURCES} ${SHARED_H
 # Target properties and linking
 # -----------------------------------------------------------------------------
 SetBuildSettings(${H510XPROJECT})
+target_link_libraries(${H510XPROJECT} PRIVATE biovault-bfloat16::biovault-bfloat16)
 SetPluginSettings(${H510XPROJECT})
 SetDebugEnvironment(${H510XPROJECT})

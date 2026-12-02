@@ -20,7 +20,7 @@
 #include "DataHierarchyItem.h"
 #include "util/Miscellaneous.h"
 
-#include "biovault_bfloat16/biovault_bfloat16.h"
+#include "bfloat16/biovault_bfloat16.h"
 
 using namespace mv;
 

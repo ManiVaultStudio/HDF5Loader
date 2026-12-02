@@ -1,10 +1,10 @@
 cmake_minimum_required(VERSION 3.24.0)
 
 # -----------------------------------------------------------------------------
-# User options
+# User options  
 # -----------------------------------------------------------------------------
-option(USE_HDF5_ARTIFACTORY_LIBS "Use the prebuilt libraries from artifactory" ON)
 
+set(MV_H5_USE_VCPKG ON)
 if(NOT DEFINED MV_H5_USE_VCPKG)
     set(MV_H5_USE_VCPKG OFF)
 elseif(MV_H5_USE_VCPKG)
@@ -58,13 +58,13 @@ include(HDF5Utils)
 # -----------------------------------------------------------------------------
 find_package(Qt6 COMPONENTS Widgets WebEngineWidgets REQUIRED)
 find_package(OpenMP REQUIRED)
-
+  
 find_package(ManiVault COMPONENTS Core PointData ClusterData CONFIG QUIET)
+find_package(biovault-bfloat16 CONFIG REQUIRED)
 
 if(MV_H5_USE_VCPKG)
-    find_package(hdf5 CONFIG REQUIRED COMPONENTS CXX HL)
+    find_package(hdf5 CONFIG REQUIRED COMPONENTS CXX HL static)
     message(STATUS "Found HDF5 with version ${hdf5_VERSION}")
-    set(USE_HDF5_ARTIFACTORY_LIBS OFF)
 else()
     include(HDF5Dependency)
 endif()
