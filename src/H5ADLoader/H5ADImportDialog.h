@@ -5,6 +5,7 @@
 #include "actions/DimensionSelectionAction.h"
 #include "actions/MoreLessIntegerAction.h"
 #include "actions/ObsmMatrixSelectionAction.h"
+#include "actions/SelectedDimensionsAction.h"
 #include "actions/TargetElementTypeAction.h"
 
 #include <PointData/StorageBackendConfiguratorAction.h>
@@ -14,6 +15,7 @@
 #include <actions/OptionsAction.h>
 #include <actions/StringAction.h>
 #include <actions/TriggerAction.h>
+#include <actions/ToggleAction.h>
 #include <actions/VerticalGroupAction.h>
 #include <util/SeverityLevel.h>
 
@@ -23,6 +25,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace mv { class Task; }
@@ -71,6 +74,19 @@ public:
     QString backendType();
 
 private:
+    struct DimensionRefinementSettings
+    {
+        int method = 0;
+        int operation = 0;
+        QString searchText;
+        bool caseSensitive = false;
+        double threshold = 0.1;
+        int standardDeviationSliderValue = 0;
+        std::vector<std::int32_t> fileDimensions;
+        QString fileRuleSource;
+        std::unordered_map<std::int32_t, bool> overrides;
+    };
+
     /** Enables import only when analysis, memory, and dataset-name checks permit it. */
     void updateImportActionState();
 
@@ -94,6 +110,11 @@ private:
 
     /** Opens the pre-import matrix dimension picker. */
     void selectDimensions();
+
+    /** Opens the core-compatible file import/export actions for dimension lists. */
+    void importDimensionSelection();
+    void exportDimensionSelection();
+    void importDimensionExclusion();
 
     /** Estimates dimension statistics, or starts an exact scan after the estimate. */
     void calculateDimensionStatistics();
@@ -130,10 +151,15 @@ private:
     mv::gui::StringAction            _matrixAction;             /**< Displays the dimensions of the H5AD X matrix. */
     mv::gui::StringAction            _datasetNameAction;        /**< Editable name assigned to the imported dataset. */
     mv::gui::VerticalGroupAction     _dimensionSelectionGroup; /**< Collapsible source-dimension selection. */
-    mv::gui::VerticalGroupAction     _dimensionSelectionDialogGroup; /**< Groups the dimension filter, table, and statistics trigger in the picker dialog. */
     MoreLessIntegerAction            _moreLessDimensionsAction; /**< Filters visible dimensions by standard deviation. */
-    DimensionSelectionAction         _dimensionSelectionAction; /**< HDF5-owned table selector for X dimensions. */
+    DimensionSelectionAction         _dimensionSelectionAction; /**< Candidate table for browsing and staging X dimensions. */
     mv::gui::TriggerAction           _computeDimensionStatisticsAction; /**< Estimates statistics first and offers an exact scan afterward. */
+    mv::gui::TriggerAction           _addDimensionsAction; /**< Commits checked candidate dimensions into the import selection. */
+    mv::gui::ToggleAction            _applyExclusionListAction; /**< Hides dimensions named in the imported exclusion list. */
+    mv::gui::TriggerAction           _importDimensionSelectionAction; /**< Loads a named dimension selection from a text file. */
+    mv::gui::TriggerAction           _exportDimensionSelectionAction; /**< Saves the committed dimension selection to a text file. */
+    mv::gui::TriggerAction           _importDimensionExclusionAction; /**< Loads dimension names to exclude from candidate browsing. */
+    SelectedDimensionsAction        _selectedDimensionsAction; /**< Committed dimensions that will be imported. */
     mv::gui::TriggerAction            _dimensionSelectionTrigger; /**< Opens the dimension-selection dialog. */
     TargetElementTypeAction          _storageTypeAction;        /**< Selects the target element type and requests its estimate. */
     StorageBackendConfiguratorAction _backendSelector;          /**< Selects the destination storage backend and opens its configuration. */
@@ -204,4 +230,8 @@ private:
     std::uint64_t                   _rows    = 0;  /**< Row count of the H5AD X matrix. */
     std::uint64_t                   _columns = 0;  /**< Column count of the H5AD X matrix. */
     std::vector<double>             _dimensionStandardDeviations; /**< Distinct exact standard deviations used by the integer slider. */
+    QStringList                     _dimensionExclusions; /**< Names loaded for optional exclusion from candidate browsing. */
+    std::function<void()>            _dimensionStatisticsStatusUpdate; /**< Refreshes the open dimension selector's statistics status. */
+    std::function<void(const std::vector<std::int32_t>&, bool, const QString&)> _dimensionPipelineAddFileRule; /**< Adds an In file refinement to the active chain using the requested Boolean operation. */
+    std::vector<DimensionRefinementSettings> _dimensionRefinementSettings; /**< Restores the dimension refinement chain when its dialog is reopened. */
 };

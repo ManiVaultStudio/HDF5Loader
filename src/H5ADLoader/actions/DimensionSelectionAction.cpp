@@ -6,7 +6,9 @@
 #include <QAction>
 #include <QMenu>
 #include <QHeaderView>
+#include <QLineEdit>
 #include <QPointer>
+#include <QPushButton>
 #include <QSortFilterProxyModel>
 #include <QSizePolicy>
 #include <QTableView>
@@ -92,6 +94,15 @@ public:
         std::sort(values.begin(), values.end());
         values.erase(std::unique(values.begin(), values.end()), values.end());
         return values;
+    }
+
+    std::vector<H5ADDimensionStatistics> statistics() const
+    {
+        std::vector<H5ADDimensionStatistics> statistics;
+        statistics.reserve(_rows.size());
+        for (const auto& row : _rows)
+            statistics.push_back(row.statistics);
+        return statistics;
     }
 
     int rowCount(const QModelIndex& parent = {}) const override
@@ -232,30 +243,75 @@ public:
     {
         if (_minimumStandardDeviation == minimumStandardDeviation)
             return;
+        beginFilterChange();
         _minimumStandardDeviation = minimumStandardDeviation;
-        invalidateFilter();
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+    }
+
+    void setDimensionSearchText(const QString& text)
+    {
+        const auto searchText = text.trimmed();
+        if (_dimensionSearchText == searchText)
+            return;
+        beginFilterChange();
+        _dimensionSearchText = searchText;
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+    }
+
+    void setExclusionList(const QStringList& dimensionNames)
+    {
+        if (_exclusionNames == dimensionNames)
+            return;
+        beginFilterChange();
+        _exclusionNames = dimensionNames;
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+    }
+
+    void setApplyExclusionList(const bool applyExclusionList)
+    {
+        if (_applyExclusionList == applyExclusionList)
+            return;
+        beginFilterChange();
+        _applyExclusionList = applyExclusionList;
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+    }
+
+    bool acceptsSourceRow(const int sourceRow) const
+    {
+        return filterAcceptsRow(sourceRow, {});
     }
 
 protected:
     bool filterAcceptsRow(const int sourceRow, const QModelIndex& sourceParent) const override
     {
-        if (_minimumStandardDeviation == -std::numeric_limits<double>::infinity())
-            return true;
+        if (_minimumStandardDeviation != -std::numeric_limits<double>::infinity())
+        {
+            const auto standardDeviationIndex = sourceModel()->index(sourceRow, 4, sourceParent);
+            const auto standardDeviation = standardDeviationIndex.data(Qt::UserRole + 1);
+            if (!standardDeviation.isValid() || standardDeviation.toDouble() < _minimumStandardDeviation)
+                return false;
+        }
 
-        const auto standardDeviationIndex = sourceModel()->index(sourceRow, 4, sourceParent);
-        const auto standardDeviation = standardDeviationIndex.data(Qt::UserRole + 1);
-        return standardDeviation.isValid() && standardDeviation.toDouble() >= _minimumStandardDeviation;
+        const auto id = sourceModel()->index(sourceRow, 1, sourceParent).data(Qt::DisplayRole).toString();
+        const auto name = sourceModel()->index(sourceRow, 2, sourceParent).data(Qt::DisplayRole).toString();
+        if (_applyExclusionList && _exclusionNames.contains(name))
+            return false;
+        if (_dimensionSearchText.isEmpty())
+            return true;
+        return id.contains(_dimensionSearchText, Qt::CaseInsensitive) || name.contains(_dimensionSearchText, Qt::CaseInsensitive);
     }
 
 private:
     double _minimumStandardDeviation = -std::numeric_limits<double>::infinity();
+    QString _dimensionSearchText;
+    QStringList _exclusionNames;
+    bool _applyExclusionList = false;
 };
 
 DimensionSelectionAction::DimensionSelectionAction(QObject* parent) :
-    mv::gui::WidgetAction(parent, "HDF5 dimension table"),
+    mv::gui::WidgetAction(parent, "Available dimensions"),
     _model(std::make_unique<H5ADDimensionTableModel>())
 {
-    setConfigurationFlag(mv::gui::WidgetAction::ConfigurationFlag::NoLabelInGroup);
     connect(_model.get(), &QAbstractItemModel::dataChanged, this, [this](const QModelIndex& topLeft, const QModelIndex& bottomRight, const QList<int>&) {
         if (topLeft.column() == 0 && bottomRight.column() == 0)
             emit selectedDimensionsChanged();
@@ -280,6 +336,11 @@ void DimensionSelectionAction::setStatistics(const std::vector<H5ADDimensionStat
     emit statisticsChanged();
 }
 
+std::vector<H5ADDimensionStatistics> DimensionSelectionAction::statistics() const
+{
+    return _model->statistics();
+}
+
 std::vector<double> DimensionSelectionAction::distinctStandardDeviations() const
 {
 	return _model->distinctStandardDeviations();
@@ -287,6 +348,7 @@ std::vector<double> DimensionSelectionAction::distinctStandardDeviations() const
 
 void DimensionSelectionAction::setMinimumStandardDeviation(const double minimumStandardDeviation)
 {
+	_minimumStandardDeviation = minimumStandardDeviation;
 	for (auto iterator = _filterModels.begin(); iterator != _filterModels.end();)
 	{
 		if (auto* filterModel = dynamic_cast<H5ADDimensionFilterProxyModel*>(iterator->data()))
@@ -299,6 +361,61 @@ void DimensionSelectionAction::setMinimumStandardDeviation(const double minimumS
 	}
 }
 
+void DimensionSelectionAction::setExclusionList(const QStringList& dimensionNames)
+{
+	_exclusionList = dimensionNames;
+    for (auto iterator = _filterModels.begin(); iterator != _filterModels.end();)
+    {
+        if (auto* filterModel = dynamic_cast<H5ADDimensionFilterProxyModel*>(iterator->data()))
+        {
+            filterModel->setExclusionList(dimensionNames);
+            ++iterator;
+        }
+        else
+            iterator = _filterModels.erase(iterator);
+    }
+}
+
+void DimensionSelectionAction::setApplyExclusionList(const bool applyExclusionList)
+{
+	_applyExclusionList = applyExclusionList;
+    for (auto iterator = _filterModels.begin(); iterator != _filterModels.end();)
+    {
+        if (auto* filterModel = dynamic_cast<H5ADDimensionFilterProxyModel*>(iterator->data()))
+        {
+            filterModel->setApplyExclusionList(applyExclusionList);
+            ++iterator;
+        }
+        else
+            iterator = _filterModels.erase(iterator);
+    }
+}
+
+void DimensionSelectionAction::selectDimensionsBasedOnVisibility(const bool selectVisible)
+{
+    std::vector<std::int32_t> selectedDimensions;
+    const auto rowCount = _model->rowCount();
+    selectedDimensions.reserve(static_cast<std::size_t>(rowCount));
+    for (int row = 0; row < rowCount; ++row)
+    {
+        bool visible = false;
+        for (auto iterator = _filterModels.begin(); iterator != _filterModels.end();)
+        {
+            if (auto* filterModel = dynamic_cast<H5ADDimensionFilterProxyModel*>(iterator->data()))
+            {
+                visible = filterModel->acceptsSourceRow(row);
+                ++iterator;
+                break;
+            }
+            else
+                iterator = _filterModels.erase(iterator);
+        }
+        if (visible == selectVisible)
+            selectedDimensions.push_back(row);
+    }
+    _model->selectDimensions(selectedDimensions);
+}
+
 void DimensionSelectionAction::selectDimensions(const std::vector<std::int32_t>& selectedDimensions)
 {
     _model->selectDimensions(selectedDimensions);
@@ -308,6 +425,10 @@ QWidget* DimensionSelectionAction::getWidget(QWidget* parent, const std::int32_t
 {
     auto* widget = new mv::gui::WidgetActionWidget(parent, this, widgetFlags);
 
+    auto* layout = new QVBoxLayout(widget);
+    layout->setContentsMargins(0, 0, 0, 0);
+    auto* search = new QLineEdit(widget);
+    search->setPlaceholderText(tr("Search by dimension name or ID"));
     auto* table = new QTableView(widget);
     table->setObjectName(QStringLiteral("HDF5DimensionTableView"));
     auto* sortModel = new H5ADDimensionFilterProxyModel(table);
@@ -315,6 +436,10 @@ QWidget* DimensionSelectionAction::getWidget(QWidget* parent, const std::int32_t
     sortModel->setSourceModel(_model.get());
     sortModel->setSortRole(Qt::UserRole + 1);
     sortModel->setDynamicSortFilter(true);
+    sortModel->setMinimumStandardDeviation(_minimumStandardDeviation);
+    sortModel->setExclusionList(_exclusionList);
+    sortModel->setApplyExclusionList(_applyExclusionList);
+    connect(search, &QLineEdit::textChanged, sortModel, &H5ADDimensionFilterProxyModel::setDimensionSearchText);
     table->setModel(sortModel);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -324,6 +449,7 @@ QWidget* DimensionSelectionAction::getWidget(QWidget* parent, const std::int32_t
     table->verticalHeader()->setVisible(false);
     table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     table->verticalHeader()->setDefaultSectionSize(22);
+    table->setFixedHeight(300);
     table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
     table->setColumnWidth(0, 28);
     table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
@@ -355,8 +481,17 @@ QWidget* DimensionSelectionAction::getWidget(QWidget* parent, const std::int32_t
         menu.exec(header->mapToGlobal(position));
     });
     table->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-	widget->setLayout(new QVBoxLayout());
-	widget->layout()->setContentsMargins(0, 0, 0, 0);
-	widget->layout()->addWidget(table);
+    layout->addWidget(search);
+    layout->addWidget(table, 1);
+    auto* selectionLayout = new QHBoxLayout();
+    auto* selectVisible = new QPushButton(tr("Select visible"), widget);
+    auto* selectNonVisible = new QPushButton(tr("Select non-visible"), widget);
+    selectVisible->setToolTip(tr("Check only dimensions visible with the current search, statistics, and exclusion filters."));
+    selectNonVisible->setToolTip(tr("Check only dimensions hidden by the current search, statistics, or exclusion filters."));
+    connect(selectVisible, &QPushButton::clicked, this, [this] { selectDimensionsBasedOnVisibility(true); });
+    connect(selectNonVisible, &QPushButton::clicked, this, [this] { selectDimensionsBasedOnVisibility(false); });
+    selectionLayout->addWidget(selectVisible);
+    selectionLayout->addWidget(selectNonVisible);
+    layout->addLayout(selectionLayout);
     return widget;
 }

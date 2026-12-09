@@ -5,8 +5,10 @@
 #include <actions/WidgetAction.h>
 
 #include <QPointer>
+#include <QStringList>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -33,11 +35,23 @@ public:
     /** Updates the statistics cells; an unavailable entry is displayed as a dash. */
     void setStatistics(const std::vector<H5ADDimensionStatistics>& statistics);
 
+    /** Returns the statistics currently available for each source dimension. */
+    std::vector<H5ADDimensionStatistics> statistics() const;
+
     /** Returns the sorted, distinct standard deviations available for filtering. */
     std::vector<double> distinctStandardDeviations() const;
 
     /** Sets the lower standard-deviation threshold in every active table view. */
     void setMinimumStandardDeviation(double minimumStandardDeviation);
+
+    /** Sets the dimension names hidden when exclusion filtering is enabled. */
+    void setExclusionList(const QStringList& dimensionNames);
+
+    /** Enables or disables filtering by the loaded exclusion list. */
+    void setApplyExclusionList(bool applyExclusionList);
+
+    /** Selects either the currently visible or hidden candidate dimensions. */
+    void selectDimensionsBasedOnVisibility(bool selectVisible);
 
 signals:
     /** Emitted when an included dimension changes. */
@@ -53,4 +67,7 @@ protected:
 private:
     std::unique_ptr<H5ADDimensionTableModel> _model; /**< Standalone Qt model for HDF5 dimension rows. */
     std::vector<QPointer<QObject>> _filterModels; /**< Proxy models hosted by dimension table views. */
+    double _minimumStandardDeviation = -std::numeric_limits<double>::infinity(); /**< Persistent lower bound for visible dimension statistics. */
+    QStringList _exclusionList; /**< Persistent list of excluded dimension names. */
+    bool _applyExclusionList = false; /**< Whether the persistent exclusion list filters candidate rows. */
 };

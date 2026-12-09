@@ -8,6 +8,10 @@ set(H5AD_ACTIONS
 	actions/ClusterSetTableViewAction.cpp
 	actions/DimensionSelectionAction.h
 	actions/DimensionSelectionAction.cpp
+	actions/SelectedDimensionsAction.h
+	actions/SelectedDimensionsAction.cpp
+	actions/SelectedDimensionsTableModel.h
+	actions/SelectedDimensionsTableModel.cpp
 	actions/MoreLessIntegerAction.h
 	actions/MoreLessIntegerAction.cpp
 	actions/TargetElementTypeAction.h
@@ -59,6 +63,10 @@ source_group(Actions FILES
 	${CMAKE_CURRENT_SOURCE_DIR}/actions/ClusterSetTableViewAction.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/actions/DimensionSelectionAction.h
 	${CMAKE_CURRENT_SOURCE_DIR}/actions/DimensionSelectionAction.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/actions/SelectedDimensionsAction.h
+	${CMAKE_CURRENT_SOURCE_DIR}/actions/SelectedDimensionsAction.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/actions/SelectedDimensionsTableModel.h
+	${CMAKE_CURRENT_SOURCE_DIR}/actions/SelectedDimensionsTableModel.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/actions/MoreLessIntegerAction.h
 	${CMAKE_CURRENT_SOURCE_DIR}/actions/MoreLessIntegerAction.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/actions/TargetElementTypeAction.h
