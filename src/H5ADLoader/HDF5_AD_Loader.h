@@ -132,8 +132,13 @@ public:
 	/** @return Dimension names discovered from the file's var index. */
 	const std::vector<QString> &getDimensionNames() const;
 
-	/** Returns importable optional top-level objects, excluding X, uns, var, varm, and varp. */
+	/**
+	 * Returns discovered optional top-level objects, excluding X, uns, var, varm, and varp.
+	 * A listed object may contain no importable payload.
+	 */
 	QStringList getOptionalObjects() const;
+	/** Returns whether obsp contains a non-empty dense or supported sparse matrix aligned to X observations. */
+	bool hasImportableObspData() const;
 	/** Returns categorical cluster sets found in obs and brief descriptions for the selection dialog. */
 	QMap<QString, H5ADClusterSetInfo> getObsClusterSets() const;
 	/** Returns numeric two-dimensional matrices within obsm, with shapes and encodings available separately. */

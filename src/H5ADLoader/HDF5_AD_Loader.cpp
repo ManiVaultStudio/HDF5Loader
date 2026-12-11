@@ -366,6 +366,110 @@ QStringList HDF5_AD_Loader::getOptionalObjects() const
 	return names;
 }
 
+bool HDF5_AD_Loader::hasImportableObspData() const
+{
+	if (!_file)
+		return false;
+
+	const auto observationCount = getMatrixShape().first;
+	if (observationCount == 0)
+		return false;
+
+	const auto hasNumericType = [](const H5::DataType& dataType) {
+		const auto dataClass = dataType.getClass();
+		return dataClass == H5T_INTEGER || dataClass == H5T_FLOAT || dataClass == H5T_ENUM;
+	};
+	const auto isImportableDenseMatrix = [observationCount, &hasNumericType](H5::DataSet& dataSet) {
+		if (!hasNumericType(dataSet.getDataType()))
+			return false;
+
+		const auto dataSpace = dataSet.getSpace();
+		if (dataSpace.getSimpleExtentNdims() != 2)
+			return false;
+
+		hsize_t dimensions[2] = {};
+		dataSpace.getSimpleExtentDims(dimensions);
+		return dimensions[0] == observationCount && dimensions[1] > 0;
+	};
+	const auto isImportableSparseMatrix = [observationCount, &hasNumericType](H5::Group& group) {
+		if (group.getNumObjs() <= 2 || !group.nameExists("data") || !group.nameExists("indices") || !group.nameExists("indptr"))
+			return false;
+
+		const auto data = group.openDataSet("data");
+		const auto indices = group.openDataSet("indices");
+		const auto indptr = group.openDataSet("indptr");
+		if (!hasNumericType(data.getDataType()) || !hasNumericType(indices.getDataType()) || !hasNumericType(indptr.getDataType()))
+			return false;
+
+		const auto dataSpace = data.getSpace();
+		const auto indicesSpace = indices.getSpace();
+		const auto indptrSpace = indptr.getSpace();
+		if (dataSpace.getSimpleExtentNdims() != 1 || indicesSpace.getSimpleExtentNdims() != 1 || indptrSpace.getSimpleExtentNdims() != 1)
+			return false;
+
+		const auto dataCount = dataSpace.getSimpleExtentNpoints();
+		const auto indicesCount = indicesSpace.getSimpleExtentNpoints();
+		const auto indptrCount = indptrSpace.getSimpleExtentNpoints();
+		return dataCount > 0 && dataCount == indicesCount && indptrCount > 1 &&
+			static_cast<std::uint64_t>(indptrCount - 1) == observationCount;
+	};
+	const auto isImportableGroup = [&](const auto& self, H5::Group& group, const std::size_t depth) -> bool {
+		if (depth > 64)
+			return false;
+
+		if (isImportableSparseMatrix(group))
+			return true;
+
+		for (hsize_t index = 0; index < group.getNumObjs(); ++index)
+		{
+			const auto name = group.getObjnameByIdx(index);
+			const auto objectType = group.getObjTypeByIdx(index);
+			if (objectType == H5G_DATASET)
+			{
+				auto dataSet = group.openDataSet(name);
+				if (isImportableDenseMatrix(dataSet))
+					return true;
+			}
+			else if (objectType == H5G_GROUP)
+			{
+				auto subGroup = group.openGroup(name);
+				if (self(self, subGroup, depth + 1))
+					return true;
+			}
+		}
+
+		return false;
+	};
+
+	try
+	{
+		for (hsize_t index = 0; index < _file->getNumObjs(); ++index)
+		{
+			if (_file->getObjnameByIdx(index) != "obsp")
+				continue;
+
+			const auto objectType = _file->getObjTypeByIdx(index);
+			if (objectType == H5G_DATASET)
+			{
+				auto dataSet = _file->openDataSet("obsp");
+				return isImportableDenseMatrix(dataSet);
+			}
+			if (objectType == H5G_GROUP)
+			{
+				auto group = _file->openGroup("obsp");
+				return isImportableGroup(isImportableGroup, group, 0);
+			}
+			return false;
+		}
+	}
+	catch (const H5::Exception&)
+	{
+		return false;
+	}
+
+	return false;
+}
+
 QMap<QString, H5ADClusterSetInfo> HDF5_AD_Loader::getObsClusterSets() const
 {
 	QMap<QString, H5ADClusterSetInfo> clusterSets;

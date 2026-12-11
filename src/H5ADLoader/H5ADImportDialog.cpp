@@ -578,6 +578,11 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
         else
             metadataToolTips.insert(name, tr("The dataset payload size could not be estimated."));
     }
+    if (_optionalObjectsAction.hasOption("obsp") && (!_loader || !_loader->hasImportableObspData()))
+    {
+        _optionalObjectsAction.setOptionEnabled("obsp", false);
+        metadataToolTips.insert("obsp", tr("No non-empty, supported observation-pair matrices were found in this file."));
+    }
     if (_optionalObjectsAction.getOptions().contains("obsm"))
         _optionalObjectsAction.setOptionConfigurationCallback("obsm", [this] { configureObsmMatrices(); });
     if (_optionalObjectsAction.getOptions().contains("obs") && !_availableClusterSets.isEmpty())
