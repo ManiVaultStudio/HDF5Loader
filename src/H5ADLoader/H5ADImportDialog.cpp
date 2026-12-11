@@ -487,6 +487,7 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
     _matrixAction(&_settingsAction, "Matrix", rows > 0 && columns > 0 ? tr("%1 rows × %2 columns").arg(rows).arg(columns) : tr("Unknown")),
     _datasetNameAction(&_settingsAction, "Dataset name", QFileInfo(fileName).baseName()),
     _dimensionSelectionGroup(&_settingsAction, "Dimension selection", true),
+    _dimensionSelectionStatusAction(&_dimensionSelectionGroup, "Selected dimensions"),
     _moreLessDimensionsAction(this, "More/Less"),
     _dimensionSelectionAction(this),
     _computeDimensionStatisticsAction(this, "Estimate"),
@@ -496,7 +497,7 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
     _exportDimensionSelectionAction(this, "Export selection"),
     _importDimensionExclusionAction(this, "Import exclusions"),
     _selectedDimensionsAction(this),
-    _dimensionSelectionTrigger(&_dimensionSelectionGroup, "Select dimensions…"),
+    _dimensionSelectionTrigger(&_dimensionSelectionGroup, "Select..."),
     _storageTypeAction(&_settingsAction, "Data type"),
     _backendSelector(&_settingsAction, sparseMatrixInfo.available ? QStringList { "Dense", "Tiled", "Sparse" } : QStringList { "Dense", "Tiled" }, "Tiled"),
     _projectOpenFileStagingAction(&_settingsAction, "Project-open file staging", { "Inherit", "Read ranges on demand", "Stage on first read", "Stage immediately" }, "Inherit"),
@@ -626,22 +627,19 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
     });
     _settingsAction.addAction(&_matrixAction);
     _settingsAction.addAction(&_datasetNameAction);
-    _dimensionSelectionGroup.setDescription(tr("<p>Choose which matrix dimensions to import. This selection applies to Dense, Sparse, and Tiled storage.</p>"));
+    _dimensionSelectionGroup.setDescription(tr("<p>Select dimensions directly, import a selection or exclusion file, or open the selector to refine by name and statistics.</p>"));
     _dimensionSelectionGroup.setExpanded(false);
-    const auto dimensionNames = getH5ADDimensionNames(_loader, columns);
-    _dimensionSelectionAction.setDimensions(static_cast<std::uint32_t>(columns), dimensionNames);
+    _dimensionNames = getH5ADDimensionNames(_loader, columns);
+    _dimensionSelectionAction.setDimensions(static_cast<std::uint32_t>(columns), _dimensionNames);
     _dimensionSelectionAction.selectDimensions({});
     std::vector<std::int32_t> allDimensions;
     allDimensions.reserve(static_cast<std::size_t>(columns));
     for (std::uint64_t dimension = 0; dimension < columns; ++dimension)
         allDimensions.push_back(static_cast<std::int32_t>(dimension));
-    _selectedDimensionsAction.setDimensions(static_cast<std::uint32_t>(columns), dimensionNames, allDimensions);
-    _importDimensionSelectionAction.setIconByName("file-import");
-    _exportDimensionSelectionAction.setIconByName("file-export");
-    _importDimensionExclusionAction.setIconByName("filter");
-    _importDimensionSelectionAction.setToolTip(tr("Add an In file refinement using Intersection with the selection file."));
+    _selectedDimensionsAction.setDimensions(static_cast<std::uint32_t>(columns), _dimensionNames, allDimensions);
+    _importDimensionSelectionAction.setToolTip(tr("Import a list of dimension names and intersect it with the current selection."));
     _exportDimensionSelectionAction.setToolTip(tr("Save the current import selection as a list of dimension names."));
-    _importDimensionExclusionAction.setToolTip(tr("Add an In file refinement using Subtract with the exclusion file."));
+    _importDimensionExclusionAction.setToolTip(tr("Import a list of dimension names and remove them from the current selection."));
     _applyExclusionListAction.setToolTip(tr("Hide dimensions whose names appear in the loaded exclusion list."));
     _addDimensionsAction.setToolTip(tr("Add the checked dimensions above to the committed import selection."));
     _moreLessDimensionsAction.setToolTip(tr("Filter dimensions by standard deviation. Estimates are marked with ~ until exact statistics are computed. Hidden rows retain their Include checkbox state."));
@@ -650,7 +648,18 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
     _computeDimensionStatisticsAction.setDefaultWidgetFlags(mv::gui::TriggerAction::IconText);
     _computeDimensionStatisticsAction.setToolTip(tr("Estimate statistics from a bounded sample. After estimating, compute exact statistics across the full matrix."));
     _dimensionSelectionTrigger.setToolTip(tr("Choose which matrix dimensions to include in the imported dataset."));
-    _dimensionSelectionGroup.addAction(&_dimensionSelectionTrigger);
+    _dimensionSelectionTrigger.setDefaultWidgetFlags(mv::gui::TriggerAction::Text);
+    _importDimensionSelectionAction.setDefaultWidgetFlags(mv::gui::TriggerAction::Text);
+    _importDimensionExclusionAction.setDefaultWidgetFlags(mv::gui::TriggerAction::Text);
+    _dimensionSelectionStatusAction.setDefaultWidgetFlags(mv::gui::StringAction::LineEdit);
+    _dimensionSelectionStatusAction.setStretch(1);
+    _dimensionSelectionStatusAction.setEnabled(false);
+    _dimensionSelectionStatusAction.setToolTip(tr("Number of dimensions currently selected for import."));
+    _dimensionSelectionGroup.setShowLabels(false);
+    _dimensionSelectionGroup.addAction(&_dimensionSelectionStatusAction, mv::gui::StringAction::LineEdit);
+    _dimensionSelectionGroup.addAction(&_dimensionSelectionTrigger, mv::gui::TriggerAction::Text);
+    _dimensionSelectionGroup.addAction(&_importDimensionSelectionAction, mv::gui::TriggerAction::Text);
+    _dimensionSelectionGroup.addAction(&_importDimensionExclusionAction, mv::gui::TriggerAction::Text);
     _settingsAction.addAction(&_dimensionSelectionGroup);
     _settingsAction.addAction(&_storageTypeAction);
     _settingsAction.addAction(&_backendSelector);
@@ -713,13 +722,9 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
     connect(&_selectedDimensionsAction, &SelectedDimensionsAction::selectedDimensionsChanged, this, [this] {
         updateImportActionState();
         updateImportChecks();
-        const auto selectedCount = static_cast<int>(_selectedDimensionsAction.selectedDimensions().size());
-        _dimensionSelectionGroup.setSubText(selectedCount == static_cast<int>(_columns)
-            ? (selectedCount == 1 ? tr("1 dimension selected") : tr("All %1 dimensions selected").arg(selectedCount))
-            : (_columns == 1 ? tr("%1 of 1 dimension selected").arg(selectedCount) : tr("%1 of %2 dimensions selected").arg(selectedCount).arg(_columns)));
+        updateDimensionSelectionStatus();
     });
-    const auto initialSelectedCount = static_cast<int>(_selectedDimensionsAction.selectedDimensions().size());
-    _dimensionSelectionGroup.setSubText(initialSelectedCount == 1 ? tr("1 dimension selected") : tr("All %1 dimensions selected").arg(initialSelectedCount));
+    updateDimensionSelectionStatus();
     connect(&_dimensionSelectionAction, &DimensionSelectionAction::statisticsChanged, this, [this] {
         _dimensionStandardDeviations = _dimensionSelectionAction.distinctStandardDeviations();
         const auto maximum = static_cast<std::int32_t>(std::min<std::size_t>(_dimensionStandardDeviations.size(), static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())));
@@ -1416,7 +1421,7 @@ void H5ADImportDialog::selectDimensions()
     allDimensions.reserve(static_cast<std::size_t>(_columns));
     for (std::uint64_t dimension = 0; dimension < _columns; ++dimension)
         allDimensions.push_back(static_cast<std::int32_t>(dimension));
-    const auto names = getH5ADDimensionNames(_loader, _columns);
+    const auto& names = _dimensionNames;
 
     const auto saveRefinementSettings = [this, &steps] {
         _dimensionRefinementSettings.clear();
@@ -1438,25 +1443,17 @@ void H5ADImportDialog::selectDimensions()
         }
     };
 
-    const auto refreshPipeline = [this, &steps, &allDimensions, &names, importSummary] {
+    const auto refreshPipeline = [this, &steps, &allDimensions, &names, importSummary, saveRefinementSettings] {
+        saveRefinementSettings();
+        const auto evaluations = evaluateDimensionRefinementChain();
         const auto statistics = _dimensionSelectionAction.statistics();
-        auto* upstream = &allDimensions;
         for (std::size_t stepIndex = 0; stepIndex < steps.size(); ++stepIndex)
         {
             auto& step = *steps[stepIndex];
-            const auto operation = stepIndex == 0 ? 0 : step.operation->currentIndex();
-            step.input = operation == 1 ? allDimensions : *upstream;
-
-            step.standardDeviationThresholds.clear();
-            for (const auto index : step.input)
-                if (index >= 0 && static_cast<std::size_t>(index) < statistics.size())
-                {
-                    const auto& stat = statistics[static_cast<std::size_t>(index)];
-                    if (stat.available && stat.finiteValueCount > 0 && std::isfinite(stat.standardDeviation))
-                        step.standardDeviationThresholds.push_back(stat.standardDeviation);
-                }
-            std::sort(step.standardDeviationThresholds.begin(), step.standardDeviationThresholds.end());
-            step.standardDeviationThresholds.erase(std::unique(step.standardDeviationThresholds.begin(), step.standardDeviationThresholds.end()), step.standardDeviationThresholds.end());
+            const auto& evaluation = evaluations[stepIndex];
+            step.input = evaluation.input;
+            step.output = evaluation.output;
+            step.standardDeviationThresholds = evaluation.standardDeviationThresholds;
             if (step.standardDeviationSlider)
             {
                 const QSignalBlocker blocker(step.standardDeviationSlider);
@@ -1470,102 +1467,6 @@ void H5ADImportDialog::selectDimensions()
                     ? tr("All standard deviations")
                     : tr("Std. dev. ≥ %1").arg(step.standardDeviationThresholds[static_cast<std::size_t>(sliderValue - 1)], 0, 'g', 6));
             }
-
-            std::vector<std::int32_t> filtered;
-            filtered.reserve(step.input.size());
-            const auto searchText = step.search->text().trimmed();
-            const auto caseSensitivity = step.caseSensitive->isChecked() ? Qt::CaseSensitive : Qt::CaseInsensitive;
-            const auto threshold = step.threshold->value();
-            for (const auto index : step.input)
-            {
-                if (index < 0 || static_cast<std::size_t>(index) >= names.size())
-                    continue;
-                bool keep = false;
-                switch (step.method->currentIndex())
-                {
-                case 0: keep = true; break;
-                case 1:
-                    keep = searchText.isEmpty() || names[static_cast<std::size_t>(index)].contains(searchText, caseSensitivity);
-                    break;
-                case 2:
-                    keep = searchText.isEmpty() || names[static_cast<std::size_t>(index)].startsWith(searchText, caseSensitivity);
-                    break;
-                case 3:
-                    keep = searchText.isEmpty() || names[static_cast<std::size_t>(index)].endsWith(searchText, caseSensitivity);
-                    break;
-                case 12:
-                    keep = !_dimensionExclusions.contains(names[static_cast<std::size_t>(index)]);
-                    break;
-                case 14:
-                    keep = step.fileDimensions.count(index) != 0;
-                    break;
-                default:
-                {
-                    const auto rule = step.method->currentIndex();
-                    if (rule == 8)
-                    {
-                        keep = step.standardDeviationSlider->value() == 0;
-                        if (!keep && static_cast<std::size_t>(index) < statistics.size())
-                        {
-                            const auto& stat = statistics[static_cast<std::size_t>(index)];
-                            const auto sliderValue = step.standardDeviationSlider->value();
-                            keep = stat.available && stat.finiteValueCount > 0 && sliderValue > 0 &&
-                                stat.standardDeviation >= step.standardDeviationThresholds[static_cast<std::size_t>(sliderValue - 1)];
-                        }
-                    }
-                    else if (static_cast<std::size_t>(index) < statistics.size())
-                    {
-                        const auto& stat = statistics[static_cast<std::size_t>(index)];
-                        if (stat.available)
-                            switch (rule)
-                            {
-                            case 4: keep = stat.finiteValueCount > 0 && stat.mean >= threshold; break;
-                            case 5: keep = stat.finiteValueCount > 0 && stat.mean <= threshold; break;
-                            case 6: keep = stat.finiteValueCount > 0 && stat.standardDeviation >= threshold; break;
-                            case 7: keep = stat.finiteValueCount > 0 && stat.standardDeviation <= threshold; break;
-                            case 9: keep = stat.finiteValueCount > 0 && stat.minimum >= threshold; break;
-                            case 10: keep = stat.finiteValueCount > 0 && stat.maximum <= threshold; break;
-                            case 11: keep = stat.finiteValueCount > 0 && stat.zeroFraction <= threshold; break;
-                            case 13: keep = stat.nanCount == 0; break;
-                                default: break;
-                            }
-                    }
-                    break;
-                }
-                }
-                if (keep)
-                    filtered.push_back(index);
-            }
-
-            const std::unordered_set<std::int32_t> previous(upstream->cbegin(), upstream->cend());
-            const std::unordered_set<std::int32_t> current(filtered.cbegin(), filtered.cend());
-            std::vector<std::int32_t> selected;
-            selected.reserve(step.input.size());
-            for (const auto index : step.input)
-            {
-                const auto wasSelected = previous.count(index) != 0;
-                const auto matchesRule = current.count(index) != 0;
-                bool selectedByRule = false;
-                if (stepIndex == 0)
-                    selectedByRule = matchesRule;
-                else
-                {
-                    switch (operation)
-                    {
-                        case 0: selectedByRule = wasSelected && matchesRule; break;
-                        case 1: selectedByRule = wasSelected || matchesRule; break;
-                        case 2: selectedByRule = wasSelected && !matchesRule; break;
-                        default: selectedByRule = false; break;
-                    }
-                }
-
-                const auto overrideSelection = step.overrides.find(index);
-                const auto isSelected = overrideSelection == step.overrides.end() ? selectedByRule : overrideSelection->second;
-                if (isSelected)
-                    selected.push_back(index);
-            }
-
-            step.output = std::move(selected);
             const auto selectedCountText = step.output.size() == 1 ? tr("1 dimension selected") : tr("%1 dimensions selected").arg(step.output.size());
             const auto availableCountText = step.input.size() == 1 ? tr("1 dimension available") : tr("%1 dimensions available").arg(step.input.size());
             step.count->setText(tr("%1 (%2)").arg(selectedCountText, availableCountText));
@@ -1577,10 +1478,9 @@ void H5ADImportDialog::selectDimensions()
                 step.tableModel->setRows(step.input, names, statistics, step.output);
                 step.table->verticalScrollBar()->setValue(scrollPosition);
             }
-            upstream = &step.output;
         }
 
-        const auto finalSelection = steps.empty() ? allDimensions : steps.back()->output;
+        const auto finalSelection = evaluations.empty() ? allDimensions : evaluations.back().output;
         if (_selectedDimensionsAction.selectedDimensions() != finalSelection)
             _selectedDimensionsAction.selectDimensions(finalSelection);
         const auto loadCountText = finalSelection.size() == 1 ? tr("1 dimension will be loaded") : tr("%1 dimensions will be loaded").arg(finalSelection.size());
@@ -1874,7 +1774,7 @@ void H5ADImportDialog::selectDimensions()
     connect(buttonBox, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     auto* buttonRow = new QHBoxLayout();
     QPushButton footerButtonSizeHint(_importDimensionSelectionAction.text(), &dialog);
-    footerButtonSizeHint.setIcon(_importDimensionSelectionAction.icon());
+    footerButtonSizeHint.hide();
     const auto footerButtonHeight = footerButtonSizeHint.sizeHint().height();
     const auto createFooterActionButton = [&dialog, footerButtonHeight](QAction& action) {
         auto* button = new QPushButton(&dialog);
@@ -1883,26 +1783,18 @@ void H5ADImportDialog::selectDimensions()
 
         auto* buttonLayout = new QHBoxLayout(button);
         buttonLayout->setContentsMargins(8, 1, 8, 1);
-        buttonLayout->setSpacing(8);
-
-        auto* iconLabel = new QLabel(button);
-        iconLabel->setFixedSize(14, 14);
-        iconLabel->setAlignment(Qt::AlignCenter);
-        iconLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
+        buttonLayout->setSpacing(0);
 
         auto* textLabel = new QLabel(button);
         textLabel->setForegroundRole(QPalette::ButtonText);
         textLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
 
-        buttonLayout->addWidget(iconLabel);
         buttonLayout->addWidget(textLabel);
         buttonLayout->setAlignment(Qt::AlignCenter);
 
         auto* actionPointer = &action;
-        const auto updateButton = [button, buttonLayout, iconLabel, textLabel, actionPointer] {
+        const auto updateButton = [button, buttonLayout, textLabel, actionPointer] {
             const auto enabled = actionPointer->isEnabled();
-            iconLabel->setPixmap(actionPointer->icon().pixmap(QSize(14, 14), enabled ? QIcon::Normal : QIcon::Disabled));
-            iconLabel->setEnabled(enabled);
             textLabel->setText(actionPointer->text());
             textLabel->setEnabled(enabled);
             button->setToolTip(actionPointer->toolTip());
@@ -1920,20 +1812,25 @@ void H5ADImportDialog::selectDimensions()
     auto* importSelectionButton = createFooterActionButton(_importDimensionSelectionAction);
     auto* exportSelectionButton = createFooterActionButton(_exportDimensionSelectionAction);
     auto* importExclusionsButton = createFooterActionButton(_importDimensionExclusionAction);
+    const QIcon tutorialIcon = mv::util::StyledIcon("lightbulb");
+    const QIcon guideIcon = mv::util::StyledIcon("circle-question");
     auto* helpButton = new QPushButton(&dialog);
-    helpButton->setIcon(mv::util::StyledIcon("book-open"));
+    helpButton->setIcon(tutorialIcon);
     helpButton->setIconSize(QSize(12, 12));
     helpButton->setFixedSize(footerButtonHeight, footerButtonHeight);
-    helpButton->setToolTip(tr("Click for a guide to dimension rules, operators, files, and statistics."));
+    helpButton->setToolTip(tr("Click to learn how to choose dimensions."));
     helpButton->setAccessibleName(tr("Dimension selection help"));
-    connect(helpButton, &QPushButton::clicked, &dialog, [this, &dialog] {
-        const auto tutorialText = tr("<p><b>Start with all dimensions.</b> The first card applies a rule to the full input.</p>"
-            "<p><b>Choose a rule.</b> Select a name or statistics rule, then use the table checkboxes to adjust the card's output. “Show selected only” filters the table.</p>"
-            "<p><b>Combine steps.</b> Intersection keeps only matches already in the previous result, Union adds rule matches from all dimensions, and Subtract removes rule matches from the previous result. Press Refine to add a card and Remove refinement to delete one.</p>"
-            "<p><b>Use files.</b> Import selection adds an In file refinement with Intersection; Import exclusions adds one with Subtract.</p>"
-            "<p><b>Statistics.</b> Statistical rules estimate from a bounded sample when needed. Use Compute exact to scan every observation.</p>"
-            "<p>The summary shows how many dimensions will be loaded out of the total available. Press OK to apply the chain.</p>");
-        QMessageBox::information(&dialog, tr("Dimension selection guide"), tutorialText);
+    connect(helpButton, &QPushButton::clicked, &dialog, [this, &dialog, tutorialIcon, guideIcon] {
+        const auto tutorialText = tr("<p><b>All dimensions are selected by default.</b> Use the checkboxes in the table to turn individual dimensions on or off. You can also choose a rule to select dimensions by name or by statistics such as mean, standard deviation, minimum, maximum, zero fraction, or missing values.</p>"
+            "<p>To narrow or expand your selection further, click <b>Refine</b> and choose another rule. <b>Intersection</b> keeps matching dimensions that are already selected. <b>Union</b> adds matches from the full list of available dimensions. <b>Subtract</b> removes matches from the current selection. You can repeat this to apply several rules in order.</p>"
+            "<p><b>Import selection</b> narrows the current selection to names in a text file. <b>Export selection</b> saves the current selection to a text file. <b>Import exclusions</b> removes names listed in a text file.</p>"
+            "<p>Statistics are estimated from a sample when a statistics rule needs them. These estimates are approximate. Choose <b>Compute exact</b> to scan every observation and get exact values.</p>");
+        QMessageBox guideDialog(&dialog);
+        guideDialog.setWindowTitle(tr("How to choose dimensions"));
+        guideDialog.setWindowIcon(tutorialIcon);
+        guideDialog.setText(tutorialText);
+        guideDialog.setIconPixmap(guideIcon.pixmap(QSize(32, 32)));
+        guideDialog.exec();
     });
     buttonRow->addWidget(helpButton);
     buttonRow->addWidget(importSelectionButton);
@@ -1960,12 +1857,163 @@ void H5ADImportDialog::selectDimensions()
     }
     _dimensionPipelineAddFileRule = {};
 
-    const auto selectedCount = static_cast<int>(_selectedDimensionsAction.selectedDimensions().size());
-    _dimensionSelectionGroup.setSubText(selectedCount == static_cast<int>(_columns)
-        ? (selectedCount == 1 ? tr("1 dimension selected") : tr("All %1 dimensions selected").arg(selectedCount))
-        : (_columns == 1 ? tr("%1 of 1 dimension selected").arg(selectedCount) : tr("%1 of %2 dimensions selected").arg(selectedCount).arg(_columns)));
+    updateDimensionSelectionStatus();
     updateImportActionState();
     updateImportChecks();
+}
+
+std::vector<H5ADImportDialog::DimensionRefinementEvaluation> H5ADImportDialog::evaluateDimensionRefinementChain()
+{
+    std::vector<std::int32_t> allDimensions;
+    allDimensions.reserve(static_cast<std::size_t>(_columns));
+    for (std::uint64_t dimension = 0; dimension < _columns; ++dimension)
+        allDimensions.push_back(static_cast<std::int32_t>(dimension));
+
+    const auto& names = _dimensionNames;
+    const auto statistics = _dimensionSelectionAction.statistics();
+    std::vector<DimensionRefinementEvaluation> evaluations;
+    evaluations.reserve(_dimensionRefinementSettings.size());
+    auto* upstream = &allDimensions;
+
+    for (std::size_t stepIndex = 0; stepIndex < _dimensionRefinementSettings.size(); ++stepIndex)
+    {
+        auto& settings = _dimensionRefinementSettings[stepIndex];
+        const auto operation = stepIndex == 0 ? 0 : settings.operation;
+        DimensionRefinementEvaluation evaluation;
+        evaluation.input = operation == 1 ? allDimensions : *upstream;
+
+        for (const auto index : evaluation.input)
+            if (index >= 0 && static_cast<std::size_t>(index) < statistics.size())
+            {
+                const auto& stat = statistics[static_cast<std::size_t>(index)];
+                if (stat.available && stat.finiteValueCount > 0 && std::isfinite(stat.standardDeviation))
+                    evaluation.standardDeviationThresholds.push_back(stat.standardDeviation);
+            }
+        std::sort(evaluation.standardDeviationThresholds.begin(), evaluation.standardDeviationThresholds.end());
+        evaluation.standardDeviationThresholds.erase(std::unique(evaluation.standardDeviationThresholds.begin(), evaluation.standardDeviationThresholds.end()), evaluation.standardDeviationThresholds.end());
+
+        auto sliderValue = 0;
+        if (!evaluation.standardDeviationThresholds.empty())
+        {
+            settings.standardDeviationSliderValue = std::clamp(settings.standardDeviationSliderValue, 0, static_cast<int>(evaluation.standardDeviationThresholds.size()));
+            sliderValue = settings.standardDeviationSliderValue;
+        }
+
+        const auto searchText = settings.searchText.trimmed();
+        const auto caseSensitivity = settings.caseSensitive ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        const std::unordered_set<std::int32_t> fileDimensions(settings.fileDimensions.cbegin(), settings.fileDimensions.cend());
+        std::vector<std::int32_t> filtered;
+        filtered.reserve(evaluation.input.size());
+        for (const auto index : evaluation.input)
+        {
+            if (index < 0 || static_cast<std::size_t>(index) >= names.size())
+                continue;
+
+            bool keep = false;
+            const auto& name = names[static_cast<std::size_t>(index)];
+            switch (settings.method)
+            {
+            case 0: keep = true; break;
+            case 1: keep = searchText.isEmpty() || name.contains(searchText, caseSensitivity); break;
+            case 2: keep = searchText.isEmpty() || name.startsWith(searchText, caseSensitivity); break;
+            case 3: keep = searchText.isEmpty() || name.endsWith(searchText, caseSensitivity); break;
+            case 8:
+                keep = sliderValue == 0;
+                if (!keep && static_cast<std::size_t>(index) < statistics.size())
+                {
+                    const auto& stat = statistics[static_cast<std::size_t>(index)];
+                    keep = stat.available && stat.finiteValueCount > 0 &&
+                        stat.standardDeviation >= evaluation.standardDeviationThresholds[static_cast<std::size_t>(sliderValue - 1)];
+                }
+                break;
+            case 12: keep = !_dimensionExclusions.contains(name); break;
+            case 14: keep = fileDimensions.count(index) != 0; break;
+            default:
+                if (static_cast<std::size_t>(index) < statistics.size())
+                {
+                    const auto& stat = statistics[static_cast<std::size_t>(index)];
+                    const auto threshold = settings.threshold;
+                    if (stat.available)
+                        switch (settings.method)
+                        {
+                        case 4: keep = stat.finiteValueCount > 0 && stat.mean >= threshold; break;
+                        case 5: keep = stat.finiteValueCount > 0 && stat.mean <= threshold; break;
+                        case 6: keep = stat.finiteValueCount > 0 && stat.standardDeviation >= threshold; break;
+                        case 7: keep = stat.finiteValueCount > 0 && stat.standardDeviation <= threshold; break;
+                        case 9: keep = stat.finiteValueCount > 0 && stat.minimum >= threshold; break;
+                        case 10: keep = stat.finiteValueCount > 0 && stat.maximum <= threshold; break;
+                        case 11: keep = stat.finiteValueCount > 0 && stat.zeroFraction <= threshold; break;
+                        case 13: keep = stat.nanCount == 0; break;
+                        default: break;
+                        }
+                }
+                break;
+            }
+
+            if (keep)
+                filtered.push_back(index);
+        }
+
+        const std::unordered_set<std::int32_t> previous(upstream->cbegin(), upstream->cend());
+        const std::unordered_set<std::int32_t> current(filtered.cbegin(), filtered.cend());
+        evaluation.output.reserve(evaluation.input.size());
+        for (const auto index : evaluation.input)
+        {
+            const auto wasSelected = previous.count(index) != 0;
+            const auto matchesRule = current.count(index) != 0;
+            bool selectedByRule = false;
+            if (stepIndex == 0)
+                selectedByRule = matchesRule;
+            else
+            {
+                switch (operation)
+                {
+                case 0: selectedByRule = wasSelected && matchesRule; break;
+                case 1: selectedByRule = wasSelected || matchesRule; break;
+                case 2: selectedByRule = wasSelected && !matchesRule; break;
+                default: break;
+                }
+            }
+
+            const auto overrideSelection = settings.overrides.find(index);
+            const auto isSelected = overrideSelection == settings.overrides.end() ? selectedByRule : overrideSelection->second;
+            if (isSelected)
+                evaluation.output.push_back(index);
+        }
+
+        evaluations.push_back(std::move(evaluation));
+        upstream = &evaluations.back().output;
+    }
+
+    return evaluations;
+}
+
+void H5ADImportDialog::addFileDimensionRule(const std::vector<std::int32_t>& dimensions, const bool isExclusion, const QString& filePath)
+{
+    if (_dimensionRefinementSettings.empty())
+        _dimensionRefinementSettings.emplace_back();
+
+    DimensionRefinementSettings settings;
+    settings.method = 14;
+    settings.operation = isExclusion ? 2 : 0;
+    settings.fileDimensions = dimensions;
+    std::sort(settings.fileDimensions.begin(), settings.fileDimensions.end());
+    settings.fileDimensions.erase(std::unique(settings.fileDimensions.begin(), settings.fileDimensions.end()), settings.fileDimensions.end());
+    settings.fileRuleSource = filePath;
+    _dimensionRefinementSettings.push_back(std::move(settings));
+
+    const auto evaluations = evaluateDimensionRefinementChain();
+    if (!evaluations.empty() && _selectedDimensionsAction.selectedDimensions() != evaluations.back().output)
+        _selectedDimensionsAction.selectDimensions(evaluations.back().output);
+}
+
+void H5ADImportDialog::updateDimensionSelectionStatus()
+{
+    const auto selectedCount = static_cast<qulonglong>(_selectedDimensionsAction.selectedDimensions().size());
+    const auto availableCount = static_cast<qulonglong>(_columns);
+    _dimensionSelectionStatusAction.setString(_columns == 1
+        ? tr("%1 of 1 dimension selected").arg(selectedCount)
+        : tr("%1 of %2 dimensions selected").arg(selectedCount).arg(availableCount));
 }
 
 void H5ADImportDialog::importDimensionSelection()
@@ -1989,18 +2037,17 @@ void H5ADImportDialog::importDimensionSelection()
                         ++requestedNameCounts[name];
                 }
 
-                const auto dimensionNames = getH5ADDimensionNames(_loader, _columns);
                 std::vector<std::int32_t> selectedDimensions;
                 QStringList unmatchedNames;
                 for (auto iterator = requestedNameCounts.cbegin(); iterator != requestedNameCounts.cend(); ++iterator)
                 {
-                    const auto found = std::find(dimensionNames.cbegin(), dimensionNames.cend(), iterator.key());
-                    if (found == dimensionNames.cend())
+                    const auto found = std::find(_dimensionNames.cbegin(), _dimensionNames.cend(), iterator.key());
+                    if (found == _dimensionNames.cend())
                         unmatchedNames.append(iterator.key());
                 }
-                for (std::size_t dimension = 0; dimension < dimensionNames.size(); ++dimension)
+                for (std::size_t dimension = 0; dimension < _dimensionNames.size(); ++dimension)
                 {
-                    auto requestedName = requestedNameCounts.find(dimensionNames[dimension]);
+                    auto requestedName = requestedNameCounts.find(_dimensionNames[dimension]);
                     if (requestedName != requestedNameCounts.end() && requestedName.value() > 0)
                     {
                         selectedDimensions.push_back(static_cast<std::int32_t>(dimension));
@@ -2011,7 +2058,7 @@ void H5ADImportDialog::importDimensionSelection()
                 if (_dimensionPipelineAddFileRule)
                     _dimensionPipelineAddFileRule(selectedDimensions, false, files.first());
                 else
-                    _selectedDimensionsAction.selectDimensions(selectedDimensions);
+                    addFileDimensionRule(selectedDimensions, false, files.first());
                 if (!unmatchedNames.isEmpty())
                     QMessageBox::warning(this, tr("Some dimensions were not found"), tr("The selection file contained %1 dimension name(s) that are not present in this matrix.").arg(unmatchedNames.size()));
             }
@@ -2038,12 +2085,11 @@ void H5ADImportDialog::exportDimensionSelection()
             QFile file(files.first());
             if (file.open(QIODevice::WriteOnly | QIODevice::Text))
             {
-                const auto dimensionNames = getH5ADDimensionNames(_loader, _columns);
                 const auto selectedDimensions = _selectedDimensionsAction.selectedDimensions();
                 for (const auto dimension : selectedDimensions)
-                    if (dimension >= 0 && static_cast<std::size_t>(dimension) < dimensionNames.size())
+                    if (dimension >= 0 && static_cast<std::size_t>(dimension) < _dimensionNames.size())
                     {
-                        file.write(dimensionNames[static_cast<std::size_t>(dimension)].toUtf8());
+                        file.write(_dimensionNames[static_cast<std::size_t>(dimension)].toUtf8());
                         file.write("\n");
                     }
             }
@@ -2077,15 +2123,16 @@ void H5ADImportDialog::importDimensionExclusion()
                         exclusionNames.insert(name);
                 }
 
-                const auto dimensionNames = getH5ADDimensionNames(_loader, _columns);
                 std::vector<std::int32_t> excludedDimensions;
-                excludedDimensions.reserve(dimensionNames.size());
-                for (std::size_t dimension = 0; dimension < dimensionNames.size(); ++dimension)
-                    if (exclusionNames.contains(dimensionNames[dimension]))
+                excludedDimensions.reserve(_dimensionNames.size());
+                for (std::size_t dimension = 0; dimension < _dimensionNames.size(); ++dimension)
+                    if (exclusionNames.contains(_dimensionNames[dimension]))
                         excludedDimensions.push_back(static_cast<std::int32_t>(dimension));
 
                 if (_dimensionPipelineAddFileRule)
                     _dimensionPipelineAddFileRule(excludedDimensions, true, files.first());
+                else
+                    addFileDimensionRule(excludedDimensions, true, files.first());
             }
             else
                 QMessageBox::warning(this, tr("Could not import exclusions"), tr("The exclusion file could not be opened."));
