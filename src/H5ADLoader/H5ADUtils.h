@@ -124,7 +124,7 @@ namespace H5AD
 		SparseStagingBenchmarkMetrics sparseStaging;
 	};
 
-	/** Reports normalized staging progress in the range [0, 1]. */
+	/** Reports normalized point-data loading or staging progress in the range [0, 1]. */
 	using ProgressCallback = std::function<void(float, const QString&)>;
 
 	/** Reports normalized metadata progress and the child HDF5 object being processed. */
@@ -170,9 +170,30 @@ namespace H5AD
 
 	void CreateColorVector(std::size_t nrOfColors, std::vector<QColor>& colors);
 
-	void LoadData(const H5::DataSet& dataset, LoaderInfo& loaderInfo, int storageType);
+	/**
+	 * @brief Loads a dense HDF5 dataset into in-memory point data.
+	 *
+	 * Rank-two datasets are read in row chunks so callers can observe progress and cancel between reads.
+	 * The callback is optional and runs synchronously on the calling thread; callback exceptions propagate.
+	 *
+	 * @param dataset HDF5 dataset to read.
+	 * @param loaderInfo Import state and destination dataset.
+	 * @param storageType Requested point-data element type or native-format sentinel.
+	 * @param progress Optional callback receiving normalized read progress and a phase description.
+	 */
+	void LoadData(const H5::DataSet& dataset, LoaderInfo& loaderInfo, int storageType, const ProgressCallback& progress = {});
 
-	void LoadData(H5::Group& group, LoaderInfo& datasetInfo, int storageType);
+	/**
+	 * @brief Loads a sparse HDF5 group into in-memory point data.
+	 *
+	 * The data, indices, and row-offset arrays are read in chunks. Dense matrix allocation and population report through the optional callback.
+	 *
+	 * @param group HDF5 group containing the sparse matrix arrays.
+	 * @param datasetInfo Import state and destination dataset.
+	 * @param storageType Requested point-data element type or native-format sentinel.
+	 * @param progress Optional callback receiving normalized load progress and a phase description.
+	 */
+	void LoadData(H5::Group& group, LoaderInfo& datasetInfo, int storageType, const ProgressCallback& progress = {});
 
 	std::string LoadIndexStrings(H5::DataSet& dataset, std::vector<QString>& result);
 
@@ -189,13 +210,15 @@ namespace H5AD
 	bool LoadCodedCategories(H5::Group& group, std::map<QString, std::vector<unsigned>>& result);
 
 	/**
-	 * Stages the H5AD X matrix as packed tiled storage and reports progress.
+	 * @brief Loads the H5AD X matrix using the selected point-data storage backend.
+	 *
+	 * Dense rank-two datasets are read in bounded row chunks. Tiled and sparse storage paths report their own staging phases.
 	 * @param h5fILE Open HDF5 file; must remain valid for the duration of the call.
 	 * @param loaderInfo Import state and destination dataset.
 	 * @param storage_type Requested point-data element/storage type.
-	 * @param progress Optional callback receiving normalized tile-staging progress.
-	 * @return True when X was staged successfully; false when no supported X object was found.
-	 * @throws std::exception When HDF5 access or staging-file creation fails.
+	 * @param progress Optional callback receiving normalized point-data loading progress and a phase description.
+	 * @return True when X was loaded successfully; false when no supported X object was found.
+	 * @throws std::exception When HDF5 access, data conversion, or staging fails.
 	 */
 	bool load_X(std::unique_ptr<H5::H5File>& h5fILE, LoaderInfo &loaderInfo, int storage_type, ProgressCallback progress = {});
 

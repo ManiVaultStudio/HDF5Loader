@@ -2029,11 +2029,16 @@ bool HDF5_AD_Loader::load(const H5ADImportOptions& options)
 
 		workflow->addSequentialStage(QObject::tr("Stage HDF5 point data"), [loader, loaderInfo, storageType = options.storageType](const mv::workflow::WorkflowPlan::Job&, const mv::workflow::SharedWorkflowExecutionContext& executionContext) {
 			const auto stageStart = std::chrono::steady_clock::now();
-			const H5AD::ProgressCallback progress = [executionContext](const float value, const QString&) {
-				if (const auto task = executionContext->getTask(); task && (task->isAboutToBeAborted() || task->isAborting() || task->isAborted()))
+			float lastReportedProgress = 0.0f;
+			const H5AD::ProgressCallback progress = [executionContext, &lastReportedProgress](const float value, const QString& description) {
+				const auto task = executionContext->getTask();
+				if (task && (task->isAboutToBeAborted() || task->isAborting() || task->isAborted()))
 					throw std::runtime_error("H5AD point-data staging canceled");
 
-				executionContext->setProgress(value);
+				lastReportedProgress = std::max(lastReportedProgress, std::clamp(value, 0.0f, 1.0f));
+				executionContext->setProgress(lastReportedProgress);
+				if (task && !description.isEmpty())
+					task->setProgressDescription(description);
 			};
 
 			try

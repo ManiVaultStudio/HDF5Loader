@@ -2201,19 +2201,192 @@ namespace H5AD
 			colors.clear();
 	}
 
+	namespace
+	{
+		template<typename T>
+		bool readDenseMatrixWithProgress(const H5::DataSet& dataset, H5Utils::MultiDimensionalData<T>& matrixData, const ProgressCallback& progress)
+		{
+			const auto fileSpace = dataset.getSpace();
+			if (fileSpace.getSimpleExtentNdims() != 2)
+			{
+				if (progress)
+					progress(0.0f, QStringLiteral("Reading dense HDF5 matrix"));
+
+				const auto readSucceeded = H5Utils::read_multi_dimensional_data(dataset, matrixData);
+				if (progress)
+					progress(0.8f, QStringLiteral("Read dense HDF5 matrix"));
+				return readSucceeded;
+			}
+
+			hsize_t dimensions[2] = {};
+			fileSpace.getSimpleExtentDims(dimensions);
+			const auto rows = static_cast<std::uint64_t>(dimensions[0]);
+			const auto columns = static_cast<std::uint64_t>(dimensions[1]);
+			if (columns != 0 && rows > std::numeric_limits<std::size_t>::max() / columns)
+				throw std::length_error("Dense HDF5 matrix exceeds the addressable memory size");
+
+			matrixData.size = { dimensions[0], dimensions[1] };
+			const auto totalElementCount = static_cast<std::size_t>(rows * columns);
+			if (progress)
+				progress(0.0f, QStringLiteral("Reading dense HDF5 matrix"));
+			matrixData.data.clear();
+			matrixData.data.reserve(totalElementCount);
+
+			if (rows == 0 || columns == 0)
+			{
+				if (progress)
+					progress(0.8f, QStringLiteral("Read dense HDF5 matrix"));
+				return true;
+			}
+
+			constexpr std::uint64_t targetChunkBytes = 16ull * 1024ull * 1024ull;
+			const auto chunkRows = std::max<std::uint64_t>(1, targetChunkBytes / sizeof(T) / columns);
+			for (std::uint64_t rowOffset = 0; rowOffset < rows;)
+			{
+				const auto rowsInChunk = std::min<std::uint64_t>(chunkRows, rows - rowOffset);
+				const hsize_t start[] = { rowOffset, 0 };
+				const hsize_t count[] = { rowsInChunk, columns };
+				auto chunkFileSpace = dataset.getSpace();
+				chunkFileSpace.selectHyperslab(H5S_SELECT_SET, count, start);
+				H5::DataSpace memorySpace(2, count);
+				const auto destinationOffset = static_cast<std::size_t>(rowOffset * columns);
+				const auto chunkElementCount = static_cast<std::size_t>(rowsInChunk * columns);
+				matrixData.data.resize(destinationOffset + chunkElementCount);
+
+				if constexpr (!std::numeric_limits<T>::is_specialized)
+				{
+					std::vector<float> floatChunk(chunkElementCount);
+					dataset.read(floatChunk.data(), H5::PredType::NATIVE_FLOAT, memorySpace, chunkFileSpace);
+					for (std::size_t index = 0; index < chunkElementCount; ++index)
+						matrixData.data[destinationOffset + index] = floatChunk[index];
+				}
+				else
+					dataset.read(matrixData.data.data() + destinationOffset, H5Utils::getH5DataType<T>(), memorySpace, chunkFileSpace);
+
+				if (progress)
+					progress(static_cast<float>(0.8 * static_cast<double>(rowOffset + rowsInChunk) / static_cast<double>(rows)), QStringLiteral("Reading dense HDF5 matrix"));
+				rowOffset += rowsInChunk;
+			}
+
+			return true;
+		}
+
+		template<typename T>
+		bool readVectorWithProgress(H5::Group& group, const std::string& name, std::vector<T>& values, const ProgressCallback& progress, const float progressStart, const float progressEnd)
+		{
+			if (!group.exists(name))
+				return false;
+
+			auto dataset = group.openDataSet(name);
+			const auto fileSpace = dataset.getSpace();
+			if (fileSpace.getSimpleExtentNdims() != 1)
+			{
+				if (progress)
+					progress(progressStart, QStringLiteral("Reading sparse HDF5 arrays"));
+
+				const auto readSucceeded = H5Utils::read_vector(group, name, &values);
+				if (progress)
+					progress(progressEnd, QStringLiteral("Read sparse HDF5 arrays"));
+				return readSucceeded;
+			}
+
+			hsize_t dimensions[1] = {};
+			fileSpace.getSimpleExtentDims(dimensions);
+			if (dimensions[0] > std::numeric_limits<std::size_t>::max())
+				throw std::length_error("Sparse HDF5 array exceeds the addressable memory size");
+
+			const auto totalElementCount = static_cast<std::size_t>(dimensions[0]);
+			values.clear();
+			if (progress)
+				progress(progressStart, QStringLiteral("Reading sparse HDF5 arrays"));
+			values.reserve(totalElementCount);
+
+			if (totalElementCount == 0)
+			{
+				if (progress)
+					progress(progressEnd, QStringLiteral("Read sparse HDF5 arrays"));
+				return true;
+			}
+
+			constexpr std::uint64_t targetChunkBytes = 16ull * 1024ull * 1024ull;
+			const auto chunkElements = std::max<std::uint64_t>(1, targetChunkBytes / sizeof(T));
+			const auto totalElements = static_cast<std::uint64_t>(totalElementCount);
+			for (std::uint64_t offset = 0; offset < totalElements;)
+			{
+				const auto count = std::min<std::uint64_t>(chunkElements, totalElements - offset);
+				const hsize_t start[] = { offset };
+				const hsize_t selection[] = { count };
+				auto chunkFileSpace = dataset.getSpace();
+				chunkFileSpace.selectHyperslab(H5S_SELECT_SET, selection, start);
+				H5::DataSpace memorySpace(1, selection);
+				const auto destinationOffset = static_cast<std::size_t>(offset);
+				values.resize(destinationOffset + static_cast<std::size_t>(count));
+				dataset.read(values.data() + destinationOffset, H5Utils::getH5DataType<T>(), memorySpace, chunkFileSpace);
+
+				if (progress)
+					progress(progressStart + (progressEnd - progressStart) * static_cast<float>(offset + count) / static_cast<float>(totalElements), QStringLiteral("Reading sparse HDF5 arrays"));
+				offset += count;
+			}
+
+			return true;
+		}
+
+		template<typename T>
+		void populateDenseMatrixFromSparseArrays(Dataset<Points> pointsDataset, const std::vector<std::uint64_t>& columnIndices, const std::vector<std::uint32_t>& rowOffsets, const std::vector<T>& values, const ProgressCallback& progress)
+		{
+			const auto numberOfRows = static_cast<std::int64_t>(pointsDataset->getNumPoints());
+			const auto numberOfColumns = pointsDataset->getNumDimensions();
+			const auto rowsPerChunk = std::max<std::int64_t>(1, numberOfRows / 100);
+			if (progress)
+				progress(0.9f, QStringLiteral("Populating dense HDF5 matrix"));
+
+			pointsDataset->visitFromBeginToEnd([&](const auto beginOfData, const auto) {
+				for (std::int64_t rowOffset = 0; rowOffset < numberOfRows;)
+				{
+					const auto rowsInChunk = std::min<std::int64_t>(rowsPerChunk, numberOfRows - rowOffset);
+					const auto endRow = rowOffset + rowsInChunk;
+					#pragma omp parallel for schedule(dynamic,1)
+					for (std::int64_t row = rowOffset; row < endRow; ++row)
+					{
+						const auto start = rowOffsets[static_cast<std::size_t>(row)];
+						const auto end = rowOffsets[static_cast<std::size_t>(row + 1)];
+						const auto pointOffset = static_cast<std::uint64_t>(row) * numberOfColumns;
+						for (std::uint64_t index = start; index < end; ++index)
+						{
+							const auto column = columnIndices[static_cast<std::size_t>(index)];
+							if (column < numberOfColumns)
+							{
+								const double value = values[static_cast<std::size_t>(index)];
+								if (value != 0.0)
+									beginOfData[pointOffset + column] = value;
+							}
+						}
+					}
+
+					if (progress)
+						progress(0.9f + 0.1f * static_cast<float>(endRow) / static_cast<float>(numberOfRows), QStringLiteral("Populating dense HDF5 matrix"));
+					rowOffset = endRow;
+				}
+			});
+			if (progress)
+				progress(1.0f, QStringLiteral("Finished loading dense HDF5 matrix"));
+		}
+	}
+
 	
 	template<typename T>
-	void LoadDataAs(const H5::DataSet& dataset, LoaderInfo &loaderInfo, bool optimize_storage_size = false, bool allow_lossy_storage = false)
+	void LoadDataAs(const H5::DataSet& dataset, LoaderInfo &loaderInfo, bool optimize_storage_size = false, bool allow_lossy_storage = false, const ProgressCallback& progress = {})
 	{
 		static_assert(sizeof(T) <= 4);
 		H5Utils::MultiDimensionalData<T> mdd;
+		float selectionProgressStart = 0.8f;
 		
 		if(!std::numeric_limits<T>::is_specialized)
 		{
 			// bfloat16
 			H5Utils::MultiDimensionalData<float> mdd_float;
 			
-			H5Utils::read_multi_dimensional_data(dataset, mdd_float);
+			readDenseMatrixWithProgress(dataset, mdd_float, progress);
 			{
 				if (mdd_float.size.size() == 2)
 				{
@@ -2222,12 +2395,15 @@ namespace H5AD
 					#pragma omp parallel for
 					for (std::ptrdiff_t i = 0; i < mdd.data.size(); ++i)
 						mdd.data[i] = mdd_float.data[i];
+					if (progress)
+						progress(0.85f, QStringLiteral("Converting dense HDF5 matrix"));
+					selectionProgressStart = 0.85f;
 				}
 			}
 		}
 		else
 		{
-			H5Utils::read_multi_dimensional_data(dataset, mdd);
+			readDenseMatrixWithProgress(dataset, mdd, progress);
 		}
 
 		if (mdd.size.size() == 2)
@@ -2248,7 +2424,7 @@ namespace H5AD
 						mdd.data.clear();
 						mdd.size.clear();
 						//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-						LoadDataAs<std::int8_t>(dataset, loaderInfo);
+						LoadDataAs<std::int8_t>(dataset, loaderInfo, false, false, progress);
 						return;
 					}
 					else
@@ -2258,7 +2434,7 @@ namespace H5AD
 							mdd.data.clear();
 							mdd.size.clear();
 							//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo);
+							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo, false, false, progress);
 							return;
 						}
 							
@@ -2271,7 +2447,7 @@ namespace H5AD
 						mdd.data.clear();
 						mdd.size.clear();
 						//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-						LoadDataAs<std::int16_t>(dataset, loaderInfo);
+						LoadDataAs<std::int16_t>(dataset, loaderInfo, false, false, progress);
 						return;
 					}
 					else
@@ -2281,7 +2457,7 @@ namespace H5AD
 							mdd.data.clear();
 							mdd.size.clear();
 							//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo);
+							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo, false, false, progress);
 							return;
 						}
 					}
@@ -2297,7 +2473,7 @@ namespace H5AD
 						mdd.data.clear();
 						mdd.size.clear();
 						//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-						LoadDataAs<std::uint8_t>(dataset, loaderInfo);
+						LoadDataAs<std::uint8_t>(dataset, loaderInfo, false, false, progress);
 						return;
 					}
 					else
@@ -2307,7 +2483,7 @@ namespace H5AD
 							mdd.data.clear();
 							mdd.size.clear();
 							//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo);
+							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo, false, false, progress);
 							return;
 						}
 					}
@@ -2319,7 +2495,7 @@ namespace H5AD
 						mdd.data.clear();
 						mdd.size.clear();
 						//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-						LoadDataAs<std::uint16_t>(dataset, loaderInfo);
+						LoadDataAs<std::uint16_t>(dataset, loaderInfo, false, false, progress);
 						return;
 					}
 					else
@@ -2329,7 +2505,7 @@ namespace H5AD
 							mdd.data.clear();
 							mdd.size.clear();
 							//reload the data since it will be moved later and even if it was copied later it would consume less memory (but more time)
-							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo);
+							LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo, false, false, progress);
 							return;
 						}
 					}
@@ -2346,15 +2522,31 @@ namespace H5AD
 			{
 				const auto sourceColumns = mdd.size[1];
 				const auto selectedColumns = loaderInfo._selectedDimensionIndices.size();
-				std::vector<T> selectedData(mdd.size[0] * selectedColumns);
-				for (std::size_t row = 0; row < mdd.size[0]; ++row)
-					for (std::size_t column = 0; column < selectedColumns; ++column)
+				const auto rows = static_cast<std::uint64_t>(mdd.size[0]);
+				constexpr std::uint64_t targetChunkBytes = 16ull * 1024ull * 1024ull;
+				const auto rowsPerChunk = std::max<std::uint64_t>(1, targetChunkBytes / sizeof(T) / selectedColumns);
+				std::vector<T> selectedData;
+				selectedData.reserve(static_cast<std::size_t>(rows * selectedColumns));
+				for (std::uint64_t rowOffset = 0; rowOffset < rows;)
+				{
+					const auto rowsInChunk = std::min<std::uint64_t>(rowsPerChunk, rows - rowOffset);
+					const auto destinationOffset = static_cast<std::size_t>(rowOffset * selectedColumns);
+					const auto chunkElementCount = static_cast<std::size_t>(rowsInChunk * selectedColumns);
+					selectedData.resize(destinationOffset + chunkElementCount);
+					for (std::uint64_t row = rowOffset; row < rowOffset + rowsInChunk; ++row)
 					{
-						const auto sourceColumn = loaderInfo._selectedDimensionIndices[column];
-						if (sourceColumn < 0 || static_cast<std::size_t>(sourceColumn) >= sourceColumns)
-							throw std::out_of_range("Selected H5AD dimension index is out of range");
-						selectedData[row * selectedColumns + column] = mdd.data[row * sourceColumns + static_cast<std::size_t>(sourceColumn)];
+						for (std::size_t column = 0; column < selectedColumns; ++column)
+						{
+							const auto sourceColumn = loaderInfo._selectedDimensionIndices[column];
+							if (sourceColumn < 0 || static_cast<std::size_t>(sourceColumn) >= sourceColumns)
+								throw std::out_of_range("Selected H5AD dimension index is out of range");
+							selectedData[static_cast<std::size_t>(row * selectedColumns + column)] = mdd.data[static_cast<std::size_t>(row * sourceColumns + static_cast<std::size_t>(sourceColumn))];
+						}
 					}
+					if (progress)
+						progress(selectionProgressStart + static_cast<float>(0.12 * static_cast<double>(rowOffset + rowsInChunk) / static_cast<double>(rows)), QStringLiteral("Applying selected dimensions"));
+					rowOffset += rowsInChunk;
+				}
 				mdd.data = std::move(selectedData);
 				mdd.size[1] = selectedColumns;
 				dimensionNames.clear();
@@ -2365,10 +2557,12 @@ namespace H5AD
 			loaderInfo._pointsDataset->setData(std::move(mdd.data), mdd.size[1]);
 			loaderInfo._pointsDataset->setDimensionNames(dimensionNames);
 			loaderInfo._pointsDataset->setProperty("Sample Names", loaderInfo._sampleNames);
+			if (progress)
+				progress(1.0f, QStringLiteral("Finished loading dense HDF5 matrix"));
 		}
 	}
 
-	void LoadData(const H5::DataSet& dataset, LoaderInfo &loaderInfo, int storageType)
+	void LoadData(const H5::DataSet& dataset, LoaderInfo &loaderInfo, int storageType, const ProgressCallback& progress)
 	{
 		if(storageType < 0) // use native format
 		{
@@ -2376,7 +2570,7 @@ namespace H5AD
 			H5T_class_t class_type = datatype.getClass();
 			 if (class_type == H5T_FLOAT)
 			{
-				LoadDataAs<float>(dataset, loaderInfo);
+				LoadDataAs<float>(dataset, loaderInfo, false, false, progress);
 			}
 			else if ((class_type == H5T_INTEGER) || (class_type == H5T_ENUM))
 			{
@@ -2385,10 +2579,10 @@ namespace H5AD
 					// signed
 					switch(datatype.getSize())
 					{
-						case 1: LoadDataAs<std::int8_t>(dataset, loaderInfo); break;
-						case 2: LoadDataAs<std::int16_t>(dataset, loaderInfo); break;
+						case 1: LoadDataAs<std::int8_t>(dataset, loaderInfo, false, false, progress); break;
+						case 2: LoadDataAs<std::int16_t>(dataset, loaderInfo, false, false, progress); break;
 						//case 4: LoadDataAs<std::int32_t>(dataset, pointsDataset); break;
-						default: LoadDataAs<float>(dataset, loaderInfo); break;
+						default: LoadDataAs<float>(dataset, loaderInfo, false, false, progress); break;
 					}
 				}
 				else
@@ -2396,10 +2590,10 @@ namespace H5AD
 					// unsigned
 					switch (datatype.getSize())
 					{
-						case 1: LoadDataAs<std::uint8_t>(dataset, loaderInfo); break;
-						case 2: LoadDataAs<std::uint16_t>(dataset, loaderInfo); break;
+						case 1: LoadDataAs<std::uint8_t>(dataset, loaderInfo, false, false, progress); break;
+						case 2: LoadDataAs<std::uint16_t>(dataset, loaderInfo, false, false, progress); break;
 						//case 4: LoadDataAs<std::uint32_t>(dataset, pointsDataset); break;
-						default: LoadDataAs<float>(dataset, loaderInfo); break;
+						default: LoadDataAs<float>(dataset, loaderInfo, false, false, progress); break;
 					}
 				}
 			}
@@ -2409,18 +2603,18 @@ namespace H5AD
 			PointData::ElementTypeSpecifier newTargetType = (PointData::ElementTypeSpecifier)storageType;
 			switch (newTargetType)
 			{
-			case PointData::ElementTypeSpecifier::float32: LoadDataAs<float>(dataset, loaderInfo); break;
-			case PointData::ElementTypeSpecifier::bfloat16: LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo); break;
-			case PointData::ElementTypeSpecifier::int16: LoadDataAs<std::int16_t>(dataset, loaderInfo); break;
-			case PointData::ElementTypeSpecifier::uint16: LoadDataAs<std::uint16_t>(dataset, loaderInfo); break;
-			case PointData::ElementTypeSpecifier::int8: LoadDataAs<std::int8_t>(dataset, loaderInfo); break;
-			case PointData::ElementTypeSpecifier::uint8: LoadDataAs<std::uint8_t>(dataset, loaderInfo); break;
+			case PointData::ElementTypeSpecifier::float32: LoadDataAs<float>(dataset, loaderInfo, false, false, progress); break;
+			case PointData::ElementTypeSpecifier::bfloat16: LoadDataAs<biovault::bfloat16_t>(dataset, loaderInfo, false, false, progress); break;
+			case PointData::ElementTypeSpecifier::int16: LoadDataAs<std::int16_t>(dataset, loaderInfo, false, false, progress); break;
+			case PointData::ElementTypeSpecifier::uint16: LoadDataAs<std::uint16_t>(dataset, loaderInfo, false, false, progress); break;
+			case PointData::ElementTypeSpecifier::int8: LoadDataAs<std::int8_t>(dataset, loaderInfo, false, false, progress); break;
+			case PointData::ElementTypeSpecifier::uint8: LoadDataAs<std::uint8_t>(dataset, loaderInfo, false, false, progress); break;
 			}
 		}
 	}
 
 	template<typename T>
-	void LoadDataAs(H5::Group& group, LoaderInfo &datasetInfo, bool optimize_storage_size = false, bool allow_lossy_storage = false)
+	void LoadDataAs(H5::Group& group, LoaderInfo &datasetInfo, bool optimize_storage_size = false, bool allow_lossy_storage = false, const ProgressCallback& progress = {})
 	{
 		static_assert(sizeof(T) <= 4);
 		bool result = true;
@@ -2434,15 +2628,17 @@ namespace H5AD
 		{
 			// bfloat16
 			std::vector<float> float_data;
-			result &= H5Utils::read_vector(group, "data", &float_data);
+			result &= readVectorWithProgress(group, "data", float_data, progress, 0.0f, 0.45f);
 			data.resize(float_data.size());
 			#pragma omp parallel for
 			for (std::ptrdiff_t i = 0; i < data.size(); ++i)
 				data[i] = float_data[i];
+			if (progress)
+				progress(0.5f, QStringLiteral("Converting sparse HDF5 values"));
 		}
 		else 
 		{
-			H5Utils::read_vector(group, "data", &data);
+			result &= readVectorWithProgress(group, "data", data, progress, 0.0f, 0.45f);
 		}
 		
 		int sizeOfT = sizeof(T);
@@ -2459,7 +2655,7 @@ namespace H5AD
 					if(H5Utils::is_integer(minVal) && H5Utils::is_integer(maxVal) && H5Utils::contains_only_integers(data))
 					{
 						data.clear();
-						return LoadDataAs<std::int8_t>(group, datasetInfo);
+						return LoadDataAs<std::int8_t>(group, datasetInfo, false, false, progress);
 						
 					}
 					
@@ -2472,7 +2668,7 @@ namespace H5AD
 						if (H5Utils::is_integer(minVal) && H5Utils::is_integer(maxVal) && H5Utils::contains_only_integers(data))
 						{
 							data.clear();
-							return LoadDataAs<std::int16_t>(group, datasetInfo);
+							return LoadDataAs<std::int16_t>(group, datasetInfo, false, false, progress);
 						}
 							
 					}
@@ -2488,7 +2684,7 @@ namespace H5AD
 					if (H5Utils::is_integer(minVal) && H5Utils::is_integer(maxVal) && H5Utils::contains_only_integers(data))
 					{
 						data.clear();
-						return LoadDataAs<std::uint8_t>(group, datasetInfo);
+						return LoadDataAs<std::uint8_t>(group, datasetInfo, false, false, progress);
 					}
 					
 				}
@@ -2499,7 +2695,7 @@ namespace H5AD
 						if (H5Utils::is_integer(minVal) && H5Utils::is_integer(maxVal) && H5Utils::contains_only_integers(data))
 						{
 							data.clear();
-							return LoadDataAs<std::uint16_t>(group, datasetInfo);
+							return LoadDataAs<std::uint16_t>(group, datasetInfo, false, false, progress);
 						}
 						
 					}
@@ -2512,13 +2708,15 @@ namespace H5AD
 				for (std::ptrdiff_t i = 0; i < data.size(); ++i)
 					bf16data[i] = data[i];
 				data.clear();
+				if (progress)
+					progress(0.55f, QStringLiteral("Converting sparse HDF5 values"));
 			}
 		}
 
 		if (result)
-			result &= H5Utils::read_vector(group, "indices", &indices);
+			result &= readVectorWithProgress(group, "indices", indices, progress, 0.55f, 0.7f);
 		if (result)
-			result &= H5Utils::read_vector(group, "indptr", &indptr);
+			result &= readVectorWithProgress(group, "indptr", indptr, progress, 0.7f, 0.8f);
 
 
 		Dataset<Points> pointsDataset = datasetInfo._pointsDataset;
@@ -2529,6 +2727,8 @@ namespace H5AD
 		const auto selectedCount = selectedDimensionIndices.empty() ? originalDimensionNames.size() : selectedDimensionIndices.size();
 		if (selectedCount == 0)
 		{
+			if (progress)
+				progress(1.0f, QStringLiteral("No dimensions selected"));
 			datasetInfo = {};
 			mv::data().removeDataset(pointsDataset);
 			return;
@@ -2548,18 +2748,28 @@ namespace H5AD
 			}
 
 			assert(data.size() == indices.size());
-			#pragma omp parallel for
-			for (std::ptrdiff_t i = 0; i < static_cast<std::ptrdiff_t>(indices.size()); ++i)
+			const auto totalValues = static_cast<std::int64_t>(indices.size());
+			const auto valuesPerChunk = std::max<std::int64_t>(1, totalValues / 100);
+			for (std::int64_t offset = 0; offset < totalValues;)
 			{
-				const auto oldColumnIndex = indices[static_cast<std::size_t>(i)];
-				const auto newColumnIndex = oldColumnIndex < dimensionIndices.size() ? dimensionIndices[oldColumnIndex] : -1;
-				if (newColumnIndex < 0)
+				const auto valuesInChunk = std::min(valuesPerChunk, totalValues - offset);
+				const auto end = offset + valuesInChunk;
+				#pragma omp parallel for
+				for (std::int64_t i = offset; i < end; ++i)
 				{
-					indices[static_cast<std::size_t>(i)] = std::numeric_limits<std::uint64_t>::max();
-					data[static_cast<std::size_t>(i)] = 0;
+					const auto oldColumnIndex = indices[static_cast<std::size_t>(i)];
+					const auto newColumnIndex = oldColumnIndex < dimensionIndices.size() ? dimensionIndices[oldColumnIndex] : -1;
+					if (newColumnIndex < 0)
+					{
+						indices[static_cast<std::size_t>(i)] = std::numeric_limits<std::uint64_t>::max();
+						data[static_cast<std::size_t>(i)] = 0;
+					}
+					else
+						indices[static_cast<std::size_t>(i)] = static_cast<std::uint64_t>(newColumnIndex);
 				}
-				else
-					indices[static_cast<std::size_t>(i)] = static_cast<std::uint64_t>(newColumnIndex);
+				if (progress)
+					progress(0.8f + 0.03f * static_cast<float>(end) / static_cast<float>(totalValues), QStringLiteral("Applying selected dimensions"));
+				offset = end;
 			}
 		}
 
@@ -2568,6 +2778,8 @@ namespace H5AD
 
 		if (result)
 		{
+			if (progress)
+				progress(0.85f, QStringLiteral("Allocating dense HDF5 matrix"));
 			if(data.empty() && bf16data.size())
 				pointsDataset->setDataElementType<biovault::bfloat16_t>();
 			else
@@ -2577,16 +2789,16 @@ namespace H5AD
 			std::uint64_t ysize = selectedDimensionNames.size();
 			dci.resize(xsize, ysize);
 			if (data.empty() && bf16data.size())
-				dci.set_sparse_row_data(indices, indptr, bf16data, TRANSFORM::None());
+				populateDenseMatrixFromSparseArrays(pointsDataset, indices, indptr, bf16data, progress);
 			else
-				dci.set_sparse_row_data(indices, indptr, data, TRANSFORM::None());
+				populateDenseMatrixFromSparseArrays(pointsDataset, indices, indptr, data, progress);
 			pointsDataset->setDimensionNames(selectedDimensionNames);
 		}
 
 		
 	}
 
-	void LoadData(H5::Group& group, LoaderInfo &datasetInfo, int storageType)
+	void LoadData(H5::Group& group, LoaderInfo &datasetInfo, int storageType, const ProgressCallback& progress)
 	{
 		
 		if (storageType < 0) // use native or optimized storage type		
@@ -2599,7 +2811,7 @@ namespace H5AD
 
 			if (class_type == H5T_FLOAT)
 			{
-				LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType == -2);
+				LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType == -2, progress);
 			}
 			else if ((class_type == H5T_INTEGER) || (class_type == H5T_ENUM))
 			{
@@ -2608,10 +2820,10 @@ namespace H5AD
 					// signed
 					switch (datatype.getSize())
 					{
-					case 1: return LoadDataAs<std::int8_t>(group, datasetInfo, storageType <= -2, storageType == -2);
-					case 2:return LoadDataAs<std::int16_t>(group, datasetInfo,  storageType <= -2, storageType <= -2);
+					case 1: return LoadDataAs<std::int8_t>(group, datasetInfo, storageType <= -2, storageType == -2, progress);
+					case 2:return LoadDataAs<std::int16_t>(group, datasetInfo, storageType <= -2, storageType <= -2, progress);
 				//	case 4: return LoadDataAs<std::int32_t>(group, datasetInfo, storageType <= -2, storageType <= -2);
-					default: return LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType <= -2);
+					default: return LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType <= -2, progress);
 					}
 				}
 				else
@@ -2619,10 +2831,10 @@ namespace H5AD
 					// unsigned
 					switch (datatype.getSize())
 					{
-					case 1: return LoadDataAs<std::uint8_t>(group, datasetInfo, storageType <= -2, storageType == -2);
-					case 2: return LoadDataAs<std::uint16_t>(group, datasetInfo, storageType <= -2, storageType == -2);
+					case 1: return LoadDataAs<std::uint8_t>(group, datasetInfo, storageType <= -2, storageType == -2, progress);
+					case 2: return LoadDataAs<std::uint16_t>(group, datasetInfo, storageType <= -2, storageType == -2, progress);
 				//	case 4: return LoadDataAs<std::uint32_t>(group, datasetInfo, storageType <= -2, storageType == -2);
-					default: return LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType == -2);
+					default: return LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType == -2, progress);
 					}
 				}
 			}
@@ -2632,12 +2844,12 @@ namespace H5AD
 			PointData::ElementTypeSpecifier newTargetType = (PointData::ElementTypeSpecifier)storageType;
 			switch (newTargetType)
 			{
-			case PointData::ElementTypeSpecifier::float32: return LoadDataAs<float>(group, datasetInfo);
-			case PointData::ElementTypeSpecifier::bfloat16: return LoadDataAs<biovault::bfloat16_t>(group, datasetInfo);
-			case PointData::ElementTypeSpecifier::int16: return LoadDataAs<std::int16_t>(group, datasetInfo);
-			case PointData::ElementTypeSpecifier::uint16: return LoadDataAs<std::uint16_t>(group, datasetInfo);
-			case PointData::ElementTypeSpecifier::int8: return LoadDataAs<std::int8_t>(group, datasetInfo);
-			case PointData::ElementTypeSpecifier::uint8: return LoadDataAs<std::uint8_t>(group, datasetInfo);
+			case PointData::ElementTypeSpecifier::float32: return LoadDataAs<float>(group, datasetInfo, false, false, progress);
+			case PointData::ElementTypeSpecifier::bfloat16: return LoadDataAs<biovault::bfloat16_t>(group, datasetInfo, false, false, progress);
+			case PointData::ElementTypeSpecifier::int16: return LoadDataAs<std::int16_t>(group, datasetInfo, false, false, progress);
+			case PointData::ElementTypeSpecifier::uint16: return LoadDataAs<std::uint16_t>(group, datasetInfo, false, false, progress);
+			case PointData::ElementTypeSpecifier::int8: return LoadDataAs<std::int8_t>(group, datasetInfo, false, false, progress);
+			case PointData::ElementTypeSpecifier::uint8: return LoadDataAs<std::uint8_t>(group, datasetInfo, false, false, progress);
 			}
 		}
 		
@@ -2948,7 +3160,7 @@ namespace H5AD
 						if (loaderInfo._storageBackendType == pointdata::storage::StorageBackendType::Sparse)
 							throw std::runtime_error("Sparse storage requires a sparse H5AD X matrix");
 						if (loaderInfo._storageBackendType != pointdata::storage::StorageBackendType::Tiled || !loadDenseDataAsTiled(dataset, loaderInfo, storageType, progress))
-							H5AD::LoadData(dataset, loaderInfo, storageType);
+							H5AD::LoadData(dataset, loaderInfo, storageType, progress);
 						break;
 
 					}
@@ -2964,7 +3176,7 @@ namespace H5AD
 								throw std::runtime_error("Unsupported sparse H5AD X matrix format");
 						}
 						else if (loaderInfo._storageBackendType != pointdata::storage::StorageBackendType::Tiled || !loadSparseDataAsTiled(group, loaderInfo, storageType, progress))
-							H5AD::LoadData(group, loaderInfo, storageType);
+							H5AD::LoadData(group, loaderInfo, storageType, progress);
 						break;
 					}
 				}
