@@ -1681,7 +1681,8 @@ H5ADMatrixScanResult HDF5_AD_Loader::analyzeTargetElementType(const bool fullSca
 
 	if (sampledValues == 0)
 		result.recommendedTypeIndex = static_cast<int>(PointData::ElementTypeSpecifier::uint8) + 3;
-	else if (allIntegral && (dataClass == H5T_FLOAT || dataType.getSize() <= 4))
+	else if (allIntegral &&
+		((dataClass == H5T_FLOAT && dataType.getSize() <= sizeof(double)) || dataType.getSize() <= sizeof(std::uint32_t)))
 	{
 		if (minimum < 0)
 		{

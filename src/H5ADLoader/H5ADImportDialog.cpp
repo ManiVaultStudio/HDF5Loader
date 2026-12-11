@@ -446,8 +446,20 @@ std::int32_t getDefaultStagingWorkerCount()
     return static_cast<std::int32_t>(std::clamp(logicalProcessorCount / 2, 1u, 8u));
 }
 
-bool isPotentiallyLossyStorageType(const int storageType, const bool sourceMayLosePrecision)
+bool isNarrowIntegerStorageType(const int storageType)
 {
+    return storageType == static_cast<int>(PointData::ElementTypeSpecifier::int8) ||
+        storageType == static_cast<int>(PointData::ElementTypeSpecifier::uint8) ||
+        storageType == static_cast<int>(PointData::ElementTypeSpecifier::int16) ||
+        storageType == static_cast<int>(PointData::ElementTypeSpecifier::uint16);
+}
+
+bool isPotentiallyLossyStorageType(const int storageType, const bool sourceMayLosePrecision,
+    const bool exactScanConfirmsIntegerType = false)
+{
+    if (exactScanConfirmsIntegerType && isNarrowIntegerStorageType(storageType))
+        return false;
+
     return sourceMayLosePrecision || storageType == -2 ||
         storageType == static_cast<int>(PointData::ElementTypeSpecifier::bfloat16) ||
         storageType == static_cast<int>(PointData::ElementTypeSpecifier::int8) ||
@@ -883,6 +895,7 @@ void H5ADImportDialog::analyzeTargetElementType(const bool fullScan)
 
         guardedDialog->_recommendedTypeIndex = scanResult->recommendedTypeIndex;
         guardedDialog->_fullScanComplete = fullScan;
+        guardedDialog->_storageTypeAction.setEstimateAvailable(!fullScan);
         guardedDialog->_storageTypeAction.setRecommendedTypeIndex(scanResult->recommendedTypeIndex);
         guardedDialog->updateImportChecks();
         const auto selectedType = scanResult->recommendedTypeIndex - 3;
@@ -918,10 +931,15 @@ void H5ADImportDialog::analyzeTargetElementType(const bool fullScan)
             guardedDialog->_dataSummaryDescription = guardedDialog->tr("The bounded sample could not estimate sparsity.");
             guardedDialog->updateDataSummaryCard();
         }
-        const auto precisionSeverity = isPotentiallyLossyStorageType(selectedType, guardedDialog->_sourceMayLosePrecision) ? mv::util::SeverityLevel::Warning : mv::util::SeverityLevel::Info;
-        const auto precisionDescription = fullScan ?
-            guardedDialog->tr("The recommendation was determined by scanning all matrix values. Selecting a narrower type may still discard precision or truncate values.") :
-            guardedDialog->tr("The recommendation is based on a bounded sample. Values outside the sample may require a wider type.");
+        const auto exactScanConfirmsIntegerType = fullScan && isNarrowIntegerStorageType(selectedType);
+        const auto precisionSeverity = isPotentiallyLossyStorageType(
+            selectedType, guardedDialog->_sourceMayLosePrecision, exactScanConfirmsIntegerType) ?
+                mv::util::SeverityLevel::Warning : mv::util::SeverityLevel::Info;
+        const auto precisionDescription = exactScanConfirmsIntegerType ?
+            guardedDialog->tr("The full scan confirmed that all values fit the recommended %1 type without truncation.").arg(guardedDialog->_storageTypeAction.getTypeAction().getCurrentText()) :
+            fullScan ?
+                guardedDialog->tr("The recommendation was determined by scanning all matrix values. Selecting a narrower type may still discard precision or truncate values.") :
+                guardedDialog->tr("The recommendation is based on a bounded sample. Values outside the sample may require a wider type.");
         guardedDialog->updatePrecisionCheck(precisionSeverity, precisionDescription);
     });
 }
@@ -2122,11 +2140,17 @@ void H5ADImportDialog::updateImportChecks()
     }
 
     const auto selectedStorageType = _storageTypeAction.getTypeAction().getCurrentIndex() - 3;
-    const auto precisionIsLossy = isPotentiallyLossyStorageType(selectedStorageType, _sourceMayLosePrecision);
+    const auto exactScanConfirmsSelectedType = _fullScanComplete &&
+        _storageTypeAction.getTypeAction().getCurrentIndex() == _recommendedTypeIndex &&
+        isNarrowIntegerStorageType(selectedStorageType);
+    const auto precisionIsLossy = isPotentiallyLossyStorageType(
+        selectedStorageType, _sourceMayLosePrecision, exactScanConfirmsSelectedType);
     const auto precisionSeverity = precisionIsLossy ? mv::util::SeverityLevel::Warning : mv::util::SeverityLevel::Info;
-    const auto precisionDescription = precisionIsLossy ?
-        tr("The selected type or source format may discard precision or truncate values. This can be irreversible; choose a wider type to preserve more information.") :
-        tr("The selected element type does not introduce a known precision reduction for this source format.");
+    const auto precisionDescription = exactScanConfirmsSelectedType ?
+        tr("The full scan confirmed that all values fit the recommended %1 type without truncation.").arg(_storageTypeAction.getTypeAction().getCurrentText()) :
+        precisionIsLossy ?
+            tr("The selected type or source format may discard precision or truncate values. This can be irreversible; choose a wider type to preserve more information.") :
+            tr("The selected element type does not introduce a known precision reduction for this source format.");
     updatePrecisionCheck(precisionSeverity, precisionDescription);
 
     const auto selectedColumns = static_cast<std::uint64_t>(_selectedDimensionsAction.selectedDimensions().size());
