@@ -185,43 +185,37 @@ void DataContainerInterface::resize(RowID rows, ColumnID columns, std::size_t re
 }
 
 
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint32_t>& row_offset, std::vector<std::int8_t>& data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, std::vector<std::int8_t>& data, TRANSFORM::Type transformType)
 {
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, std::int8_t>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, std::int8_t>(this->m_data, column_index, row_offset, data, transformType);
 }
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint32_t>& row_offset, std::vector<std::int16_t>& data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, std::vector<std::int16_t>& data, TRANSFORM::Type transformType)
 {
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, std::int16_t>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, std::int16_t>(this->m_data, column_index, row_offset, data, transformType);
 }
-/*
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint32_t>& row_offset, std::vector<std::int32_t>& data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, std::vector<std::int32_t>& data, TRANSFORM::Type transformType)
 {
-	static_assert(false);
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, std::int32_t>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, std::int32_t>(this->m_data, column_index, row_offset, data, transformType);
 }
-*/
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint32_t>& row_offset, std::vector<std::uint8_t>& data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, std::vector<std::uint8_t>& data, TRANSFORM::Type transformType)
 {
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, std::uint8_t>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, std::uint8_t>(this->m_data, column_index, row_offset, data, transformType);
 }
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint32_t>& row_offset, std::vector<std::uint16_t>& data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, std::vector<std::uint16_t>& data, TRANSFORM::Type transformType)
 {
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, std::uint16_t>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, std::uint16_t>(this->m_data, column_index, row_offset, data, transformType);
 }
-/*
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint32_t>& row_offset, std::vector<std::uint32_t>& data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, std::vector<std::uint32_t>& data, TRANSFORM::Type transformType)
 {
-	static_assert(false);
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, std::uint32_t>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, std::uint32_t>(this->m_data, column_index, row_offset, data, transformType);
 }
-*/
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t> &column_index, std::vector<uint32_t> &row_offset, std::vector<float> &data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t> &column_index, std::vector<uint64_t> &row_offset, std::vector<float> &data, TRANSFORM::Type transformType)
 {
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, float>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, float>(this->m_data, column_index, row_offset, data, transformType);
 }
-void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint32_t>& row_offset, std::vector<biovault::bfloat16_t>& data, TRANSFORM::Type transformType)
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, std::vector<biovault::bfloat16_t>& data, TRANSFORM::Type transformType)
 {
-	local::set_sparse_row_data_impl<uint64_t, uint32_t, biovault::bfloat16_t>(this->m_data, column_index, row_offset, data, transformType);
+	local::set_sparse_row_data_impl<uint64_t, uint64_t, biovault::bfloat16_t>(this->m_data, column_index, row_offset, data, transformType);
 }
 
 
@@ -234,8 +228,16 @@ void DataContainerInterface::set_sparse_row_data(H5Utils::VectorHolder& column_i
 	});
 }
 
+void DataContainerInterface::set_sparse_row_data(std::vector<uint64_t>& column_index, std::vector<uint64_t>& row_offset, H5Utils::VectorHolder& data, TRANSFORM::Type transformType)
+{
+	data.visit([this, &column_index, &row_offset, transformType](auto& vec)
+	{
+		return local::set_sparse_row_data_impl(this->m_data, column_index, row_offset, vec, transformType);
+	});
+}
 
-void DataContainerInterface::increase_sparse_row_data(std::vector<uint64_t> &column_index, std::vector<uint32_t> &row_offset, std::vector<float> &data, TRANSFORM::Type transformType)
+
+void DataContainerInterface::increase_sparse_row_data(std::vector<uint64_t> &column_index, std::vector<uint64_t> &row_offset, std::vector<float> &data, TRANSFORM::Type transformType)
 {
 	
 	std::int64_t lrows = local::safe_numeric_cast<std::int64_t>(m_data->getNumPoints());
@@ -271,7 +273,7 @@ void DataContainerInterface::increase_sparse_row_data(std::vector<uint64_t> &col
 		});
 }
 
-void DataContainerInterface::set_sparse_column_data(std::vector<uint64_t> &row_index, std::vector<uint32_t> &column_offset, std::vector<float> &data, TRANSFORM::Type transformType /*= TRANSFORM::NONE*/)
+void DataContainerInterface::set_sparse_column_data(std::vector<uint64_t> &row_index, std::vector<uint64_t> &column_offset, std::vector<float> &data, TRANSFORM::Type transformType /*= TRANSFORM::NONE*/)
 {
 	const std::int64_t columns = local::safe_numeric_cast<std::int64_t>(m_data->getNumDimensions());
 	local::Progress progress(m_data->getDataHierarchyItem(), "Loading Data", columns);
@@ -303,7 +305,7 @@ void DataContainerInterface::set_sparse_column_data(std::vector<uint64_t> &row_i
 		});
 }
 
-void DataContainerInterface::increase_sparse_column_data(std::vector<uint64_t> &row_index, std::vector<uint32_t> &column_offset, std::vector<float> &data, TRANSFORM::Type transformType /*= TRANSFORM::NONE*/)
+void DataContainerInterface::increase_sparse_column_data(std::vector<uint64_t> &row_index, std::vector<uint64_t> &column_offset, std::vector<float> &data, TRANSFORM::Type transformType /*= TRANSFORM::NONE*/)
 
 {
 	const std::int64_t columns = local::safe_numeric_cast<std::int64_t>(m_data->getNumDimensions());
