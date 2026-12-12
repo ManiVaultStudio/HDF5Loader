@@ -98,7 +98,7 @@ namespace TOME
 
 				std::vector<std::int32_t> vector_dims;
 				std::vector<uint64_t> vector_i;
-				std::vector<uint32_t> vector_p;
+				std::vector<uint64_t> vector_p;
 				std::vector<float> vector_x;
 				H5Utils::read_vector(exon_or_intron, "dims", &vector_dims);
 				H5Utils::read_vector(exon_or_intron, "i", &vector_i);
@@ -125,7 +125,7 @@ namespace TOME
 
 				std::vector<std::int32_t> vector_dims;
 				std::vector<uint64_t> vector_i;
-				std::vector<uint32_t> vector_p;
+				std::vector<uint64_t> vector_p;
 				std::vector<float> vector_x;
 				H5Utils::read_vector(exon_or_intron, "dims", &vector_dims);
 				

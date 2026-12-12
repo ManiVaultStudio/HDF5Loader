@@ -262,7 +262,7 @@ namespace H5AD
 		
 		std::vector<T> data;
 		std::vector<std::uint64_t> indices;
-		std::vector<std::uint32_t> indptr;
+		std::vector<std::uint64_t> indptr;
 		std::vector<biovault::bfloat16_t> bf16data;
 		
 		if(!std::numeric_limits<T>::is_specialized)
@@ -457,9 +457,15 @@ namespace H5AD
 			std::uint64_t ysize = selectedDimensionNames.size();
 			dci.resize(xsize, ysize);
 			if (data.empty() && bf16data.size())
-				dci.set_sparse_row_data(indices, indptr, bf16data, TRANSFORM::None());
+			{
+				H5Utils::VectorHolder values(std::move(bf16data));
+				dci.set_sparse_row_data(indices, indptr, values, TRANSFORM::None());
+			}
 			else
-				dci.set_sparse_row_data(indices, indptr, data, TRANSFORM::None());
+			{
+				H5Utils::VectorHolder values(std::move(data));
+				dci.set_sparse_row_data(indices, indptr, values, TRANSFORM::None());
+			}
 			pointsDataset->setDimensionNames(selectedDimensionNames);
 		}
 
@@ -483,14 +489,14 @@ namespace H5AD
 			}
 			else if ((class_type == H5T_INTEGER) || (class_type == H5T_ENUM))
 			{
-				if (H5Tget_sign(class_type))
+				if (H5Tget_sign(datatype.getId()) == H5T_SGN_2)
 				{
 					// signed
 					switch (datatype.getSize())
 					{
 					case 1: return LoadDataAs<std::int8_t>(group, datasetInfo, storageType <= -2, storageType == -2);
 					case 2:return LoadDataAs<std::int16_t>(group, datasetInfo,  storageType <= -2, storageType <= -2);
-				//	case 4: return LoadDataAs<std::int32_t>(group, datasetInfo, storageType <= -2, storageType <= -2);
+					case 4: return LoadDataAs<std::int32_t>(group, datasetInfo, storageType <= -2, storageType <= -2);
 					default: return LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType <= -2);
 					}
 				}
@@ -501,7 +507,7 @@ namespace H5AD
 					{
 					case 1: return LoadDataAs<std::uint8_t>(group, datasetInfo, storageType <= -2, storageType == -2);
 					case 2: return LoadDataAs<std::uint16_t>(group, datasetInfo, storageType <= -2, storageType == -2);
-				//	case 4: return LoadDataAs<std::uint32_t>(group, datasetInfo, storageType <= -2, storageType == -2);
+					case 4: return LoadDataAs<std::uint32_t>(group, datasetInfo, storageType <= -2, storageType == -2);
 					default: return LoadDataAs<float>(group, datasetInfo, storageType <= -2, storageType == -2);
 					}
 				}
@@ -514,6 +520,8 @@ namespace H5AD
 			{
 			case PointData::ElementTypeSpecifier::float32: return LoadDataAs<float>(group, datasetInfo);
 			case PointData::ElementTypeSpecifier::bfloat16: return LoadDataAs<biovault::bfloat16_t>(group, datasetInfo);
+			case PointData::ElementTypeSpecifier::int32: return LoadDataAs<std::int32_t>(group, datasetInfo);
+			case PointData::ElementTypeSpecifier::uint32: return LoadDataAs<std::uint32_t>(group, datasetInfo);
 			case PointData::ElementTypeSpecifier::int16: return LoadDataAs<std::int16_t>(group, datasetInfo);
 			case PointData::ElementTypeSpecifier::uint16: return LoadDataAs<std::uint16_t>(group, datasetInfo);
 			case PointData::ElementTypeSpecifier::int8: return LoadDataAs<std::int8_t>(group, datasetInfo);
@@ -615,14 +623,17 @@ namespace H5AD
 			return loadSuccess;
 
 		H5Utils::VectorHolder data;
-		H5Utils::VectorHolder indices;
-		H5Utils::VectorHolder indptr;
+		std::vector<std::uint64_t> indices;
+		std::vector<std::uint64_t> indptr;
 
 		bool readDataSuccess = H5Utils::read_vector(group, "data", data);
-		bool readIndicesSuccess = H5Utils::read_vector(group, "indices", indices);
-		bool readIndicesPtrSuccess = H5Utils::read_vector(group, "indptr", indptr);
+		bool readIndicesSuccess = H5Utils::read_vector(group, "indices", &indices);
+		bool readIndicesPtrSuccess = H5Utils::read_vector(group, "indptr", &indptr);
 
 		if(!(readDataSuccess && readIndicesSuccess && readIndicesPtrSuccess))
+			return loadSuccess;
+
+		if (indices.empty())
 			return loadSuccess;
 
 		std::uint64_t xsize = indptr.size() > 0 ? indptr.size() - 1 : 0;
@@ -630,7 +641,7 @@ namespace H5AD
 		if(xsize != loaderInfo._pointsDataset->getNumPoints())
 			return loadSuccess;
 
-		std::uint64_t ysize = indices.visit<std::uint64_t>([](auto& vec) { return *std::max_element(vec.cbegin(), vec.cend()); }) + 1;
+		std::uint64_t ysize = *std::max_element(indices.cbegin(), indices.cend()) + 1;
 
 		// Data name
 		QString numericalDatasetName = QString(h5groupName.c_str()) /* + " (numerical)" */;
@@ -671,8 +682,8 @@ namespace H5AD
 
 			// Store sparse data as sparse
 			std::vector<float> data_float = data.getVectorAs<float>();
-			std::vector<size_t> column_index = indices.getVectorAs<size_t>();
-			std::vector<size_t> row_offset = indptr.getVectorAs<size_t>();
+			std::vector<size_t> column_index(indices.cbegin(), indices.cend());
+			std::vector<size_t> row_offset(indptr.cbegin(), indptr.cend());
 
 			auto numericalDataset_p = static_cast<Points*>(numericalDataset.getDataset());
 
