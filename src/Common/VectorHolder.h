@@ -17,6 +17,8 @@ namespace H5Utils
 		using VariantOfVectors = std::variant <
 			std::vector<float>,
 			std::vector<biovault::bfloat16_t>,
+			std::vector<std::int32_t>,
+			std::vector<std::uint32_t>,
 			std::vector<std::int16_t>,
 			std::vector<std::uint16_t>,
 			std::vector<std::int8_t>,
@@ -29,6 +31,8 @@ namespace H5Utils
 		{
 			float32,
 			bfloat16,
+			int32,
+			uint32,
 			int16,
 			uint16,
 			int8,
@@ -43,6 +47,8 @@ namespace H5Utils
 			{ {
 				"float32",
 				"bfloat16",
+				"int32",
+				"uint32",
 				"int16",
 				"uint16",
 				"int8",
@@ -128,6 +134,8 @@ namespace H5Utils
 		using is_allowed_type = std::disjunction<
 			std::is_same<T, float>,
 			std::is_same<T, biovault::bfloat16_t>,
+			std::is_same<T, std::int32_t>,
+			std::is_same<T, std::uint32_t>,
 			std::is_same<T, std::int16_t>,
 			std::is_same<T, std::uint16_t>,
 			std::is_same<T, std::int8_t>,
@@ -250,6 +258,8 @@ namespace H5Utils
 			{
 				case ElementTypeSpecifier::float32: return H5::PredType::NATIVE_FLOAT;
 				//case ElementTypeSpecifier::bfloat16: throw std::bad_variant_access();
+				case ElementTypeSpecifier::int32: return H5::PredType::NATIVE_INT32;
+				case ElementTypeSpecifier::uint32: return H5::PredType::NATIVE_UINT32;
 				case ElementTypeSpecifier::int16: return H5::PredType::NATIVE_INT16;
 				case ElementTypeSpecifier::uint16: return H5::PredType::NATIVE_UINT16;
 				case ElementTypeSpecifier::int8: return H5::PredType::NATIVE_INT8;
@@ -265,6 +275,10 @@ namespace H5Utils
 				setElementTypeSpecifier(ElementTypeSpecifier::uint8);
 			else if (predType == H5::PredType::NATIVE_UINT16)
 				setElementTypeSpecifier(ElementTypeSpecifier::uint16);
+			else if (predType == H5::PredType::NATIVE_INT32)
+				setElementTypeSpecifier(ElementTypeSpecifier::int32);
+			else if (predType == H5::PredType::NATIVE_UINT32)
+				setElementTypeSpecifier(ElementTypeSpecifier::uint32);
 			else if (predType == H5::PredType::NATIVE_INT8)
 				setElementTypeSpecifier(ElementTypeSpecifier::int8);
 			else if (predType == H5::PredType::NATIVE_INT16)

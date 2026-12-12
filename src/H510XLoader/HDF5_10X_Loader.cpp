@@ -58,7 +58,7 @@ shape	uint64	Tuple of (n_rows, n_columns)
 				H5::Group group = file.openGroup(objectName1);
 				std::vector<float> data;
 				std::vector<biovault::bfloat16_t> data16;
-				std::vector<uint32_t> indptr;
+				std::vector<uint64_t> indptr;
 				std::vector<uint64_t> indices;
 				std::vector<std::string> barcodes;
 				std::vector<std::string> genes;
@@ -427,7 +427,7 @@ shape	uint64	Tuple of (n_rows, n_columns)
 			H5::Group group = _file->openGroup(objectName1);
 			std::vector<float> data;
 			std::vector<biovault::bfloat16_t> data16;
-			std::vector<uint32_t> indptr;
+			std::vector<uint64_t> indptr;
 			std::vector<uint64_t> indices;
 			
 
