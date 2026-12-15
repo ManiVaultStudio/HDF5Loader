@@ -144,6 +144,9 @@ namespace H5AD
 	{
 		mv::Dataset<Points>          _pointsDataset;             /**< Point dataset being populated. */
 		QString                      _sourceFileName;            /**< Source H5AD file path. */
+		QString                      _observationOrderBy; /**< obs categorical field requested for stable row grouping. */
+		std::vector<std::uint64_t>   _observationRowOrder; /**< Output row to source row mapping; empty preserves source order. */
+		std::vector<std::uint64_t>   _sourceToObservationRow; /**< Source row to output row mapping; empty preserves source order. */
 		std::shared_ptr<ImportBenchmarkData> _importBenchmark; /**< Optional instrumentation collected for the import benchmark JSON. */
 		QString                      _stagingDirectory;         /**< Application-managed staging root used for this import. */
 		mv::pointdata::storage::StorageBackendType _storageBackendType = mv::pointdata::storage::StorageBackendType::Tiled; /**< Selected backend for X; sparse input is retained in memory, while tiled input uses packed staging. */

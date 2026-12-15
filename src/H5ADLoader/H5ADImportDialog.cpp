@@ -486,6 +486,7 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
     _fileAction(&_settingsAction, "File", QFileInfo(fileName).fileName()),
     _matrixAction(&_settingsAction, "Matrix", rows > 0 && columns > 0 ? tr("%1 rows × %2 columns").arg(rows).arg(columns) : tr("Unknown")),
     _datasetNameAction(&_settingsAction, "Dataset name", QFileInfo(fileName).baseName()),
+    _observationOrderAction(&_settingsAction, "Order observations by"),
     _dimensionSelectionGroup(&_settingsAction, "Dimension selection", true),
     _dimensionSelectionStatusAction(&_dimensionSelectionGroup, "Selected dimensions"),
     _moreLessDimensionsAction(this, "More/Less"),
@@ -571,6 +572,13 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
         storageTypeNames.append(QString::fromLatin1(name));
     _storageTypeAction.getTypeAction().initialize(storageTypeNames, storageTypeNames[qBound(0, storageTypeIndex, storageTypeNames.size() - 1)]);
 
+    QStringList observationOrderOptions { tr("Source order") };
+    observationOrderOptions.append(_availableClusterSets.keys());
+    _observationOrderAction.initialize(observationOrderOptions, observationOrderOptions.first());
+    _observationOrderAction.setDefaultWidgetFlags(mv::gui::OptionAction::ComboBox);
+    _observationOrderAction.setDescription(tr("<p>Optionally group observations by a categorical field in <i>obs</i>. Encoded categories follow their stored category order; string fields follow the order in which each value first appears. Observations within each category keep their original order.</p>"));
+    _observationOrderAction.setVisible(!_availableClusterSets.isEmpty());
+
     QStringList selectedObjects;
     for (const auto& name : optionalObjects)
         if (selectedOptionalObjects.contains(name))
@@ -627,6 +635,8 @@ H5ADImportDialog::H5ADImportDialog(const QString& fileName, const QString& stagi
     });
     _settingsAction.addAction(&_matrixAction);
     _settingsAction.addAction(&_datasetNameAction);
+    if (!_availableClusterSets.isEmpty())
+        _settingsAction.addAction(&_observationOrderAction);
     _dimensionSelectionGroup.setDescription(tr("<p>Select dimensions directly, import a selection or exclusion file, or open the selector to refine by name and statistics.</p>"));
     _dimensionSelectionGroup.setExpanded(false);
     _dimensionNames = getH5ADDimensionNames(_loader, columns);
@@ -766,6 +776,8 @@ H5ADImportOptions H5ADImportDialog::options()
 {
     H5ADImportOptions result;
     result.datasetName = _datasetNameAction.getString().trimmed();
+    if (_observationOrderAction.getCurrentText() != tr("Source order"))
+        result.observationOrderBy = _observationOrderAction.getCurrentText();
     const auto selectedDimensions = _selectedDimensionsAction.selectedDimensions();
     result.selectedDimensionIndices.reserve(selectedDimensions.size());
     for (const auto dimensionIndex : selectedDimensions)

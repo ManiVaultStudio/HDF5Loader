@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QMainWindow>
 #include <QTextStream>
 #include <QUuid>
@@ -19,6 +20,7 @@
 #include <util/BlobCodec.h>
 #include <util/CodecRegistry.h>
 #include <util/Serialization.h>
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <condition_variable>
@@ -58,6 +60,346 @@ namespace H5AD
 	{
 		constexpr std::size_t tiledRowSize = 256;
 		constexpr std::size_t tiledColumnSize = 256;
+
+		bool isObservationPairMatrixName(QString name)
+		{
+			while (name.startsWith(QLatin1Char('/')))
+				name.remove(0, 1);
+			return name == QStringLiteral("obsp") || name.startsWith(QStringLiteral("obsp/"));
+		}
+
+		std::vector<std::uint64_t> buildCategoryRowOrder(const std::vector<std::int64_t>& categoryBySourceRow, const std::size_t categoryCount)
+		{
+			const auto getCategoryIndex = [categoryCount](const std::int64_t category) {
+				if (category == -1)
+					return categoryCount;
+				if (category < 0 || static_cast<std::size_t>(category) >= categoryCount)
+					throw std::runtime_error("Observation category code is outside the category labels");
+				return static_cast<std::size_t>(category);
+			};
+			const auto rowCount = categoryBySourceRow.size();
+			std::vector<std::uint64_t> counts(categoryCount + 1, 0);
+			for (const auto category : categoryBySourceRow)
+				++counts[getCategoryIndex(category)];
+
+			std::vector<std::uint64_t> next(categoryCount + 1, 0);
+			for (std::size_t category = 1; category < next.size(); ++category)
+				next[category] = next[category - 1] + counts[category - 1];
+
+			std::vector<std::uint64_t> rowOrder(rowCount);
+			for (std::size_t sourceRow = 0; sourceRow < rowCount; ++sourceRow)
+			{
+				const auto category = getCategoryIndex(categoryBySourceRow[sourceRow]);
+				rowOrder[static_cast<std::size_t>(next[category]++)] = static_cast<std::uint64_t>(sourceRow);
+			}
+			return rowOrder;
+		}
+
+		std::vector<std::uint64_t> buildCategoryRowOrder(const std::vector<QString>& labels)
+		{
+			QHash<QString, std::int64_t> categoryIndices;
+			std::vector<std::int64_t> categoryBySourceRow;
+			categoryBySourceRow.reserve(labels.size());
+			for (const auto& label : labels)
+			{
+				auto category = categoryIndices.constFind(label);
+				if (category == categoryIndices.cend())
+				{
+					const auto newIndex = static_cast<std::int64_t>(categoryIndices.size());
+					categoryIndices.insert(label, newIndex);
+					categoryBySourceRow.push_back(newIndex);
+				}
+				else
+					categoryBySourceRow.push_back(category.value());
+			}
+			return buildCategoryRowOrder(categoryBySourceRow, static_cast<std::size_t>(categoryIndices.size()));
+		}
+
+		std::vector<QString> readCategoryLabels(H5::Group& group, const std::string& name)
+		{
+			std::vector<QString> labels;
+			if (H5Utils::read_vector_string(group.openDataSet(name), labels))
+				return labels;
+
+			H5Utils::VectorHolder values;
+			if (H5Utils::read_vector(group, name, values))
+				values.visit([&labels](const auto& entries) {
+					labels.reserve(entries.size());
+					for (const auto value : entries)
+						labels.push_back(QString::number(value));
+				});
+			return labels;
+		}
+
+		std::vector<std::uint64_t> createObservationRowOrder(H5::H5File& file, const QString& fieldName, const std::uint64_t expectedRows)
+		{
+			if (fieldName.isEmpty() || !file.nameExists("obs"))
+				throw std::runtime_error("The selected observation order field is unavailable in obs");
+
+			const auto components = fieldName.split('/', Qt::SkipEmptyParts);
+			if (components.isEmpty())
+				throw std::runtime_error("The selected observation order field has an invalid path");
+
+			const auto obsType = file.getObjTypeByIdx([&file]() {
+				for (hsize_t index = 0; index < file.getNumObjs(); ++index)
+					if (file.getObjnameByIdx(index) == "obs")
+						return index;
+				return static_cast<hsize_t>(-1);
+			}());
+			if (obsType == H5G_DATASET)
+			{
+				std::map<std::string, std::vector<QVariant>> compound;
+				const auto dataset = file.openDataSet("obs");
+				if (!H5Utils::read_compound(dataset, compound))
+					throw std::runtime_error("Unable to read the selected field from the obs table");
+				const auto field = compound.find(components.last().toStdString());
+				if (field == compound.cend() || field->second.size() != expectedRows)
+					throw std::runtime_error("The selected obs field does not match the primary matrix rows");
+				std::vector<QString> labels;
+				labels.reserve(field->second.size());
+				for (const auto& value : field->second)
+					labels.push_back(value.toString());
+				auto order = buildCategoryRowOrder(labels);
+				return order;
+			}
+			if (obsType != H5G_GROUP)
+				throw std::runtime_error("The selected observation order field is not stored in a supported obs table");
+
+			auto group = file.openGroup("obs");
+			for (int componentIndex = 0; componentIndex + 1 < components.size(); ++componentIndex)
+				group = group.openGroup(components[componentIndex].toStdString());
+			const auto name = components.last().toStdString();
+			std::vector<std::int64_t> categoryCodes;
+			std::vector<QString> categories;
+			if (group.getObjTypeByIdx([&group, &name]() {
+				for (hsize_t index = 0; index < group.getNumObjs(); ++index)
+					if (group.getObjnameByIdx(index) == name)
+						return index;
+				return static_cast<hsize_t>(-1);
+			}()) == H5G_GROUP)
+			{
+				auto categoryGroup = group.openGroup(name);
+				if (!categoryGroup.nameExists("codes") || !categoryGroup.nameExists("categories") || !H5Utils::read_vector(categoryGroup, "codes", &categoryCodes))
+					throw std::runtime_error("The selected obs category group has an unsupported encoding");
+				categories = readCategoryLabels(categoryGroup, "categories");
+			}
+			else
+			{
+				auto dataset = group.openDataSet(name);
+				if (H5Utils::read_vector_string(dataset, categories))
+				{
+					if (categories.size() != expectedRows)
+						throw std::runtime_error("The selected obs field does not match the primary matrix rows");
+					return buildCategoryRowOrder(categories);
+				}
+
+				const auto typeClass = dataset.getDataType().getClass();
+				if ((typeClass != H5T_INTEGER && typeClass != H5T_ENUM && typeClass != H5T_FLOAT) || !dataset.attrExists("categories") || !group.nameExists("__categories"))
+					throw std::runtime_error("The selected obs field is not a supported categorical column");
+				if (typeClass == H5T_FLOAT)
+				{
+					std::vector<double> numericCodes;
+					if (!H5Utils::read_vector(group, name, &numericCodes))
+						throw std::runtime_error("Unable to read category codes for the selected obs field");
+					categoryCodes.reserve(numericCodes.size());
+					const auto int64Limit = std::ldexp(1.0, 63);
+					for (const auto code : numericCodes)
+					{
+						if (!std::isfinite(code) || std::trunc(code) != code || code < -int64Limit || code >= int64Limit)
+							throw std::runtime_error("The selected obs field contains a non-integer category code");
+						categoryCodes.push_back(static_cast<std::int64_t>(code));
+					}
+				}
+				else if (!H5Utils::read_vector(group, name, &categoryCodes))
+					throw std::runtime_error("Unable to read category codes for the selected obs field");
+				auto categoryGroup = group.openGroup("__categories");
+				if (!categoryGroup.nameExists(name))
+					throw std::runtime_error("Category labels for the selected obs field are unavailable");
+				categories = readCategoryLabels(categoryGroup, name);
+			}
+
+			if (categoryCodes.size() != expectedRows)
+				throw std::runtime_error("The selected obs category data does not match the primary matrix rows");
+			auto order = buildCategoryRowOrder(categoryCodes, categories.size());
+			return order;
+		}
+
+		std::uint64_t getH5ADObservationCount(H5::H5File& file)
+		{
+			if (!file.nameExists("X"))
+				return 0;
+			const auto objectIndex = [&file]() {
+				for (hsize_t index = 0; index < file.getNumObjs(); ++index)
+					if (file.getObjnameByIdx(index) == "X")
+						return index;
+				return static_cast<hsize_t>(-1);
+			}();
+			if (file.getObjTypeByIdx(objectIndex) == H5G_DATASET)
+			{
+				const auto dataset = file.openDataSet("X");
+				const auto space = dataset.getSpace();
+				if (space.getSimpleExtentNdims() != 2)
+					return 0;
+				hsize_t shape[2] = {};
+				space.getSimpleExtentDims(shape);
+				return shape[0];
+			}
+			if (file.getObjTypeByIdx(objectIndex) == H5G_GROUP)
+			{
+				auto group = file.openGroup("X");
+				if (group.attrExists("shape"))
+				{
+					auto attribute = group.openAttribute("shape");
+					const auto space = attribute.getSpace();
+					if (space.getSimpleExtentNdims() == 1 && space.getSimpleExtentNpoints() == 2)
+					{
+						hsize_t shape[2] = {};
+						attribute.read(H5::PredType::NATIVE_HSIZE, shape);
+						return shape[0];
+					}
+				}
+				if (group.nameExists("indptr"))
+				{
+					const auto indptr = group.openDataSet("indptr");
+					const auto count = indptr.getSpace().getSimpleExtentNpoints();
+					return count > 0 ? static_cast<std::uint64_t>(count - 1) : 0;
+				}
+			}
+			return 0;
+		}
+
+		template<typename T>
+		void reorderObservationRows(std::vector<T>& values, const std::uint64_t rows, const std::uint64_t columns, const std::vector<std::uint64_t>& rowOrder)
+		{
+			if (rowOrder.empty() || values.empty())
+				return;
+			if (rowOrder.size() != rows || rows * columns != values.size())
+				throw std::runtime_error("Observation-aligned metadata does not match the selected row order");
+
+			std::vector<std::uint8_t> visited(static_cast<std::size_t>(rows), 0);
+			for (const auto sourceRow : rowOrder)
+			{
+				if (sourceRow >= rows)
+					throw std::out_of_range("Observation row order contains an invalid source row");
+				if (visited[static_cast<std::size_t>(sourceRow)])
+					throw std::runtime_error("Observation row order contains duplicate source rows");
+				visited[static_cast<std::size_t>(sourceRow)] = 1;
+			}
+			std::fill(visited.begin(), visited.end(), 0);
+			std::vector<T> rowBuffer(static_cast<std::size_t>(columns));
+			for (std::uint64_t startRow = 0; startRow < rows; ++startRow)
+			{
+				if (visited[static_cast<std::size_t>(startRow)])
+					continue;
+				std::move(values.begin() + static_cast<std::ptrdiff_t>(startRow * columns), values.begin() + static_cast<std::ptrdiff_t>((startRow + 1) * columns), rowBuffer.begin());
+				auto destinationRow = startRow;
+				while (true)
+				{
+					visited[static_cast<std::size_t>(destinationRow)] = 1;
+					const auto sourceRow = rowOrder[static_cast<std::size_t>(destinationRow)];
+					if (sourceRow == startRow)
+					{
+						std::move(rowBuffer.begin(), rowBuffer.end(), values.begin() + static_cast<std::ptrdiff_t>(destinationRow * columns));
+						break;
+					}
+					std::move(values.begin() + static_cast<std::ptrdiff_t>(sourceRow * columns), values.begin() + static_cast<std::ptrdiff_t>((sourceRow + 1) * columns), values.begin() + static_cast<std::ptrdiff_t>(destinationRow * columns));
+					destinationRow = sourceRow;
+				}
+			}
+		}
+
+		template<typename T>
+		void reorderObservationColumns(std::vector<T>& values, const std::uint64_t rows, const std::uint64_t columns, const std::vector<std::uint64_t>& columnOrder)
+		{
+			if (columnOrder.empty() || values.empty())
+				return;
+			if (columnOrder.size() != columns || rows * columns != values.size())
+				throw std::runtime_error("Observation-pair metadata does not match the selected row order");
+
+			std::vector<std::uint8_t> visited(static_cast<std::size_t>(columns), 0);
+			for (const auto sourceColumn : columnOrder)
+			{
+				if (sourceColumn >= columns)
+					throw std::out_of_range("Observation-pair column order contains an invalid source column");
+				if (visited[static_cast<std::size_t>(sourceColumn)])
+					throw std::runtime_error("Observation-pair column order contains duplicate source columns");
+				visited[static_cast<std::size_t>(sourceColumn)] = 1;
+			}
+			std::fill(visited.begin(), visited.end(), 0);
+			std::vector<T> columnBuffer(1);
+			for (std::uint64_t row = 0; row < rows; ++row)
+			{
+				std::fill(visited.begin(), visited.end(), 0);
+				for (std::uint64_t startColumn = 0; startColumn < columns; ++startColumn)
+				{
+					if (visited[static_cast<std::size_t>(startColumn)])
+						continue;
+					const auto rowOffset = static_cast<std::size_t>(row * columns);
+					columnBuffer[0] = std::move(values[rowOffset + static_cast<std::size_t>(startColumn)]);
+					auto destinationColumn = startColumn;
+					while (true)
+					{
+						visited[static_cast<std::size_t>(destinationColumn)] = 1;
+						const auto sourceColumn = columnOrder[static_cast<std::size_t>(destinationColumn)];
+						if (sourceColumn == startColumn)
+						{
+							values[rowOffset + static_cast<std::size_t>(destinationColumn)] = std::move(columnBuffer[0]);
+							break;
+						}
+						values[rowOffset + static_cast<std::size_t>(destinationColumn)] = std::move(values[rowOffset + static_cast<std::size_t>(sourceColumn)]);
+						destinationColumn = sourceColumn;
+					}
+				}
+			}
+		}
+
+		void reorderClusterIndices(std::map<QString, std::vector<unsigned>>& categories, const std::vector<std::uint64_t>& sourceToDestination)
+		{
+			if (sourceToDestination.empty())
+				return;
+			for (auto& [name, rows] : categories)
+			{
+				for (auto& row : rows)
+				{
+					if (row >= sourceToDestination.size())
+						throw std::out_of_range("Categorical obs row index is out of range");
+					row = static_cast<unsigned>(sourceToDestination[row]);
+				}
+				std::sort(rows.begin(), rows.end());
+			}
+		}
+
+		template<typename Value, typename Pointer>
+		void reorderSparseCsrRows(std::vector<std::uint64_t>& indices, std::vector<Pointer>& rowPointers, std::vector<Value>& values, const std::vector<std::uint64_t>& rowOrder)
+		{
+			if (rowOrder.empty())
+				return;
+			if (rowPointers.size() != rowOrder.size() + 1 || indices.size() != values.size())
+				throw std::runtime_error("Sparse matrix arrays do not match the selected observation order");
+
+			std::vector<std::uint64_t> reorderedIndices;
+			std::vector<Pointer> reorderedPointers(rowPointers.size(), 0);
+			std::vector<Value> reorderedValues;
+			reorderedIndices.reserve(indices.size());
+			reorderedValues.reserve(values.size());
+			for (std::size_t destinationRow = 0; destinationRow < rowOrder.size(); ++destinationRow)
+			{
+				const auto sourceRow = rowOrder[destinationRow];
+				const auto first = static_cast<std::size_t>(rowPointers.at(static_cast<std::size_t>(sourceRow)));
+				const auto last = static_cast<std::size_t>(rowPointers.at(static_cast<std::size_t>(sourceRow + 1)));
+				if (last < first || last > values.size())
+					throw std::runtime_error("Sparse matrix row pointers are invalid");
+				for (auto entry = first; entry < last; ++entry)
+				{
+					reorderedIndices.push_back(indices[entry]);
+					reorderedValues.push_back(std::move(values[entry]));
+				}
+				reorderedPointers[destinationRow + 1] = static_cast<Pointer>(reorderedIndices.size());
+			}
+		indices = std::move(reorderedIndices);
+		rowPointers = std::move(reorderedPointers);
+		values = std::move(reorderedValues);
+		}
 
 		class StripWorkerPool
 		{
@@ -395,7 +737,7 @@ namespace H5AD
 			return bytes;
 		}
 
-		QByteArray readH5ADSelectedTile(const H5::DataSet& dataset, const PointData::ElementTypeSpecifier elementType, const std::uint64_t rowOffset, const std::vector<std::int32_t>& selectedColumns, const std::uint64_t destinationColumnOffset, const std::uint64_t rows, const std::uint64_t columns)
+		QByteArray readH5ADSelectedTile(const H5::DataSet& dataset, const PointData::ElementTypeSpecifier elementType, const std::uint64_t rowOffset, const std::vector<std::int32_t>& selectedColumns, const std::vector<std::uint64_t>& rowOrder, const std::vector<std::uint64_t>& columnOrder, const std::uint64_t destinationColumnOffset, const std::uint64_t rows, const std::uint64_t columns)
 		{
 			const auto elementSize = getTiledElementSize(elementType);
 			QByteArray bytes(static_cast<qsizetype>(rows * columns * elementSize), Qt::Uninitialized);
@@ -403,11 +745,16 @@ namespace H5AD
 			for (std::uint64_t row = 0; row < rows; ++row)
 				for (std::uint64_t column = 0; column < columns; ++column)
 				{
-					const auto sourceColumn = selectedColumns[static_cast<std::size_t>(destinationColumnOffset + column)];
-					if (sourceColumn < 0)
+					const auto destinationRow = rowOffset + row;
+					const auto sourceRow = rowOrder.empty() ? destinationRow : rowOrder.at(static_cast<std::size_t>(destinationRow));
+					const auto destinationColumn = destinationColumnOffset + column;
+					const auto sourceColumn = !columnOrder.empty()
+						? columnOrder.at(static_cast<std::size_t>(destinationColumn))
+						: selectedColumns.empty() ? destinationColumn : static_cast<std::uint64_t>(selectedColumns.at(static_cast<std::size_t>(destinationColumn)));
+					if (!selectedColumns.empty() && columnOrder.empty() && selectedColumns.at(static_cast<std::size_t>(destinationColumn)) < 0)
 						throw std::out_of_range("Selected H5AD dimension index is out of range");
 					const auto coordinate = static_cast<std::size_t>((row * columns + column) * 2);
-					coordinates[coordinate] = static_cast<hsize_t>(rowOffset + row);
+					coordinates[coordinate] = static_cast<hsize_t>(sourceRow);
 					coordinates[coordinate + 1] = static_cast<hsize_t>(sourceColumn);
 				}
 			H5::DataSpace fileSpace = dataset.getSpace();
@@ -440,6 +787,73 @@ namespace H5AD
 				default: throw std::runtime_error("Unsupported tiled H5AD element type");
 				}
 			}
+			return bytes;
+		}
+
+		template<typename T>
+		void readTiledRowSelection(const H5::DataSet& dataset, const H5::DataType& readType, const H5::DataSpace& memorySpace, const H5::DataSpace& fileSpace, QByteArray& bytes)
+		{
+			const auto elementCount = static_cast<std::size_t>(memorySpace.getSimpleExtentNpoints());
+			std::vector<T> values(elementCount);
+			dataset.read(values.data(), readType, memorySpace, fileSpace);
+			std::memcpy(bytes.data(), values.data(), static_cast<std::size_t>(bytes.size()));
+		}
+
+		QByteArray readH5ADOrderedTile(const H5::DataSet& dataset, const PointData::ElementTypeSpecifier elementType, const std::vector<std::uint64_t>& rowOrder, const std::uint64_t rowOffset, const std::uint64_t columnOffset, const std::uint64_t rows, const std::uint64_t columns)
+		{
+			std::vector<std::pair<std::uint64_t, std::uint64_t>> sourceRows;
+			sourceRows.reserve(static_cast<std::size_t>(rows));
+			for (std::uint64_t destinationRow = 0; destinationRow < rows; ++destinationRow)
+			{
+				const auto sourceRow = rowOrder.at(static_cast<std::size_t>(rowOffset + destinationRow));
+				sourceRows.emplace_back(sourceRow, destinationRow);
+			}
+			std::sort(sourceRows.begin(), sourceRows.end());
+
+			H5::DataSpace fileSpace = dataset.getSpace();
+			fileSpace.selectNone();
+			for (std::size_t first = 0; first < sourceRows.size();)
+			{
+				std::size_t last = first + 1;
+				while (last < sourceRows.size() && sourceRows[last].first == sourceRows[last - 1].first + 1)
+					++last;
+				const hsize_t start[] = { sourceRows[first].first, columnOffset };
+				const hsize_t count[] = { static_cast<hsize_t>(last - first), columns };
+				fileSpace.selectHyperslab(H5S_SELECT_OR, count, start);
+				first = last;
+			}
+			const hsize_t memoryDimensions[] = { rows, columns };
+			H5::DataSpace memorySpace(2, memoryDimensions);
+			const auto elementSize = getTiledElementSize(elementType);
+			QByteArray sortedBytes(static_cast<qsizetype>(rows * columns * elementSize), Qt::Uninitialized);
+			if (elementType == PointData::ElementTypeSpecifier::bfloat16)
+			{
+				std::vector<float> values(static_cast<std::size_t>(rows * columns));
+				dataset.read(values.data(), H5::PredType::NATIVE_FLOAT, memorySpace, fileSpace);
+				auto* destination = reinterpret_cast<biovault::bfloat16_t*>(sortedBytes.data());
+				for (std::size_t index = 0; index < values.size(); ++index)
+					destination[index] = values[index];
+			}
+			else
+			{
+				const auto readType = getTiledReadType(elementType);
+				switch (elementType)
+				{
+				case PointData::ElementTypeSpecifier::float32: readTiledRowSelection<float>(dataset, readType, memorySpace, fileSpace, sortedBytes); break;
+				case PointData::ElementTypeSpecifier::int32: readTiledRowSelection<std::int32_t>(dataset, readType, memorySpace, fileSpace, sortedBytes); break;
+				case PointData::ElementTypeSpecifier::uint32: readTiledRowSelection<std::uint32_t>(dataset, readType, memorySpace, fileSpace, sortedBytes); break;
+				case PointData::ElementTypeSpecifier::int16: readTiledRowSelection<std::int16_t>(dataset, readType, memorySpace, fileSpace, sortedBytes); break;
+				case PointData::ElementTypeSpecifier::uint16: readTiledRowSelection<std::uint16_t>(dataset, readType, memorySpace, fileSpace, sortedBytes); break;
+				case PointData::ElementTypeSpecifier::int8: readTiledRowSelection<std::int8_t>(dataset, readType, memorySpace, fileSpace, sortedBytes); break;
+				case PointData::ElementTypeSpecifier::uint8: readTiledRowSelection<std::uint8_t>(dataset, readType, memorySpace, fileSpace, sortedBytes); break;
+				default: throw std::runtime_error("Unsupported tiled H5AD element type");
+				}
+			}
+
+			QByteArray bytes(static_cast<qsizetype>(rows * columns * elementSize), Qt::Uninitialized);
+			const auto rowBytes = static_cast<std::size_t>(columns * elementSize);
+			for (std::size_t sortedRow = 0; sortedRow < sourceRows.size(); ++sortedRow)
+				std::memcpy(bytes.data() + static_cast<std::size_t>(sourceRows[sortedRow].second) * rowBytes, sortedBytes.constData() + sortedRow * rowBytes, rowBytes);
 			return bytes;
 		}
 
@@ -862,7 +1276,7 @@ namespace H5AD
 			return mv::util::codecRegistry().createCodec(nullptr, codecName);
 		}
 
-		std::shared_ptr<StagedPointData> stageDenseData(const H5::DataSet& dataset, const PointData::ElementTypeSpecifier elementType, const std::uint64_t rows, const std::uint64_t sourceColumns, const QString& stagingRoot, const pointdata::storage::StorageBackendConfiguration& configuration, const H5AD::ProgressCallback& progress, H5AD::DenseStagingBenchmarkMetrics* benchmarkMetrics = nullptr, const int zstdCompressionLevel = 3, const std::vector<std::int32_t>& selectedColumns = {})
+		std::shared_ptr<StagedPointData> stageDenseData(const H5::DataSet& dataset, const PointData::ElementTypeSpecifier elementType, const std::uint64_t rows, const std::uint64_t sourceColumns, const QString& stagingRoot, const pointdata::storage::StorageBackendConfiguration& configuration, const H5AD::ProgressCallback& progress, H5AD::DenseStagingBenchmarkMetrics* benchmarkMetrics = nullptr, const int zstdCompressionLevel = 3, const std::vector<std::int32_t>& selectedColumns = {}, const std::vector<std::uint64_t>& rowOrder = {}, const std::vector<std::uint64_t>& columnOrder = {})
 		{
 			const auto stagingStartTime = std::chrono::steady_clock::now();
 			const auto columns = selectedColumns.empty() ? sourceColumns : static_cast<std::uint64_t>(selectedColumns.size());
@@ -989,9 +1403,13 @@ namespace H5AD
 							const auto tileRows = std::min<std::uint64_t>(staging->rowTileSize, rows - rowOffset);
 							const auto tileColumns = std::min<std::uint64_t>(staging->columnTileSize, columns - columnOffset);
 							const auto readStartTime = std::chrono::steady_clock::now();
-							const auto bytes = selectedColumns.empty()
-								? readH5ADTile(dataset, elementType, rowOffset, columnOffset, tileRows, tileColumns)
-								: readH5ADSelectedTile(dataset, elementType, rowOffset, selectedColumns, columnOffset, tileRows, tileColumns);
+							QByteArray bytes;
+							if (selectedColumns.empty() && columnOrder.empty())
+								bytes = rowOrder.empty()
+									? readH5ADTile(dataset, elementType, rowOffset, columnOffset, tileRows, tileColumns)
+									: readH5ADOrderedTile(dataset, elementType, rowOrder, rowOffset, columnOffset, tileRows, tileColumns);
+							else
+								bytes = readH5ADSelectedTile(dataset, elementType, rowOffset, selectedColumns, rowOrder, columnOrder, columnOffset, tileRows, tileColumns);
 							readMilliseconds += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readStartTime).count());
 							stagedBytes += static_cast<std::uint64_t>(bytes.size());
 
@@ -1351,7 +1769,25 @@ namespace H5AD
 			return values;
 		}
 
-		std::shared_ptr<StagedPointData> stageSparseData(const H5::DataSet& dataSet, const H5::DataSet& indicesSet, const H5::DataSet& indptrSet, const std::uint64_t rows, const std::uint64_t columns, const std::uint64_t sourceColumns, const std::vector<std::int32_t>& selectedDimensions, const QString& stagingRoot, const PointData::ElementTypeSpecifier elementType, const pointdata::storage::StorageBackendConfiguration& configuration, const std::size_t bucketingThreadCount, const std::size_t stagingThreadCount, const std::size_t rowChunkTileFactor, const H5AD::ProgressCallback& progress, const int zstdCompressionLevel, H5AD::SparseStagingBenchmarkMetrics* benchmark)
+		template<typename T>
+		std::vector<T> readH5ADSelection(const H5::DataSet& dataset, const std::vector<std::uint64_t>& positions, const H5::DataType& readType)
+		{
+			if (positions.empty())
+				return {};
+			std::vector<hsize_t> coordinates;
+			coordinates.reserve(positions.size());
+			for (const auto position : positions)
+				coordinates.push_back(static_cast<hsize_t>(position));
+			std::vector<T> values(positions.size());
+			H5::DataSpace fileSpace = dataset.getSpace();
+			fileSpace.selectElements(H5S_SELECT_SET, static_cast<hsize_t>(coordinates.size()), coordinates.data());
+			const hsize_t memoryDimensions[] = { static_cast<hsize_t>(positions.size()) };
+			H5::DataSpace memorySpace(1, memoryDimensions);
+			dataset.read(values.data(), readType, memorySpace, fileSpace);
+			return values;
+		}
+
+		std::shared_ptr<StagedPointData> stageSparseData(const H5::DataSet& dataSet, const H5::DataSet& indicesSet, const H5::DataSet& indptrSet, const std::uint64_t rows, const std::uint64_t columns, const std::uint64_t sourceColumns, const std::vector<std::int32_t>& selectedDimensions, const QString& stagingRoot, const PointData::ElementTypeSpecifier elementType, const pointdata::storage::StorageBackendConfiguration& configuration, const std::size_t bucketingThreadCount, const std::size_t stagingThreadCount, const std::size_t rowChunkTileFactor, const H5AD::ProgressCallback& progress, const int zstdCompressionLevel, H5AD::SparseStagingBenchmarkMetrics* benchmark, const std::vector<std::uint64_t>& rowOrder = {})
 		{
 			struct SparseTileEntry
 			{
@@ -1645,26 +2081,83 @@ namespace H5AD
 				const auto lastTileRow = std::min<std::uint64_t>(staging->tileRows, superTileRow + chunkTileRows);
 				const auto superTileRowCount = std::min<std::uint64_t>((lastTileRow - superTileRow) * staging->rowTileSize, rows - sourceRowOffset);
 				const auto readStart = std::chrono::steady_clock::now();
-				auto componentReadStart = std::chrono::steady_clock::now();
-				auto indptr = readH5ADRange<std::uint64_t>(indptrSet, sourceRowOffset, superTileRowCount + 1, H5::PredType::NATIVE_UINT64);
-				indptrReadMilliseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - componentReadStart).count()), std::memory_order_relaxed);
+				const auto pointerReadStart = std::chrono::steady_clock::now();
+				std::vector<std::uint64_t> indptr;
+				std::vector<std::uint64_t> indices;
+				std::vector<float> values;
+				std::vector<std::uint64_t> entryPositions;
+				std::uint64_t valueCount = 0;
+				std::uint64_t sourceEntryOffset = 0;
+				if (rowOrder.empty())
+				{
+					indptr = readH5ADRange<std::uint64_t>(indptrSet, sourceRowOffset, superTileRowCount + 1, H5::PredType::NATIVE_UINT64);
+					sourceEntryOffset = indptr.front();
+					valueCount = indptr.back() - sourceEntryOffset;
+					for (auto& pointer : indptr)
+						pointer -= sourceEntryOffset;
+				}
+				else
+				{
+					std::vector<std::uint64_t> pointerPositions;
+					pointerPositions.reserve(static_cast<std::size_t>(superTileRowCount * 2));
+					for (std::uint64_t outputRow = sourceRowOffset; outputRow < sourceRowOffset + superTileRowCount; ++outputRow)
+					{
+						const auto sourceRow = rowOrder.at(static_cast<std::size_t>(outputRow));
+						if (sourceRow >= rows)
+							throw std::out_of_range("Sparse H5AD row order contains an invalid source row");
+						pointerPositions.push_back(sourceRow);
+						pointerPositions.push_back(sourceRow + 1);
+					}
+					std::sort(pointerPositions.begin(), pointerPositions.end());
+					pointerPositions.erase(std::unique(pointerPositions.begin(), pointerPositions.end()), pointerPositions.end());
+					const auto selectedPointers = readH5ADSelection<std::uint64_t>(indptrSet, pointerPositions, H5::PredType::NATIVE_UINT64);
+					const auto getPointer = [&pointerPositions, &selectedPointers](const std::uint64_t position) {
+						const auto it = std::lower_bound(pointerPositions.cbegin(), pointerPositions.cend(), position);
+						if (it == pointerPositions.cend() || *it != position)
+							throw std::runtime_error("Sparse H5AD row pointer is missing");
+						return selectedPointers[static_cast<std::size_t>(std::distance(pointerPositions.cbegin(), it))];
+					};
+
+					indptr.resize(static_cast<std::size_t>(superTileRowCount) + 1, 0);
+					for (std::uint64_t localRow = 0; localRow < superTileRowCount; ++localRow)
+					{
+						const auto sourceRow = rowOrder.at(static_cast<std::size_t>(sourceRowOffset + localRow));
+						const auto firstEntry = getPointer(sourceRow);
+						const auto lastEntry = getPointer(sourceRow + 1);
+						if (lastEntry < firstEntry)
+							throw std::runtime_error("Sparse H5AD row pointers are not monotonic");
+						const auto rowEntryCount = lastEntry - firstEntry;
+						if (rowEntryCount > std::numeric_limits<std::size_t>::max() - entryPositions.size())
+							throw std::overflow_error("Sparse H5AD row chunk is too large to reorder");
+						for (auto entry = firstEntry; entry < lastEntry; ++entry)
+							entryPositions.push_back(entry);
+						indptr[static_cast<std::size_t>(localRow + 1)] = entryPositions.size();
+					}
+					valueCount = static_cast<std::uint64_t>(entryPositions.size());
+				}
+				indptrReadMilliseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - pointerReadStart).count()), std::memory_order_relaxed);
 				hdf5ReadCalls.fetch_add(1, std::memory_order_relaxed);
 				indptrReadCalls.fetch_add(1, std::memory_order_relaxed);
-				const auto valueCount = indptr.back() - indptr.front();
-				componentReadStart = std::chrono::steady_clock::now();
-				auto indices = valueCount > 0 ? readH5ADRange<std::uint64_t>(indicesSet, indptr.front(), valueCount, H5::PredType::NATIVE_UINT64) : std::vector<std::uint64_t>();
+				auto componentReadStart = std::chrono::steady_clock::now();
+				indices = valueCount > 0
+					? (rowOrder.empty() ? readH5ADRange<std::uint64_t>(indicesSet, sourceEntryOffset, valueCount, H5::PredType::NATIVE_UINT64) : readH5ADSelection<std::uint64_t>(indicesSet, entryPositions, H5::PredType::NATIVE_UINT64))
+					: std::vector<std::uint64_t>();
 				indicesReadMilliseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - componentReadStart).count()), std::memory_order_relaxed);
 				if (valueCount > 0)
+				{
 					hdf5ReadCalls.fetch_add(1, std::memory_order_relaxed);
-				if (valueCount > 0)
 					indicesReadCalls.fetch_add(1, std::memory_order_relaxed);
+				}
 				componentReadStart = std::chrono::steady_clock::now();
-				auto values = valueCount > 0 ? readH5ADRange<float>(dataSet, indptr.front(), valueCount, H5::PredType::NATIVE_FLOAT) : std::vector<float>();
+				values = valueCount > 0
+					? (rowOrder.empty() ? readH5ADRange<float>(dataSet, sourceEntryOffset, valueCount, H5::PredType::NATIVE_FLOAT) : readH5ADSelection<float>(dataSet, entryPositions, H5::PredType::NATIVE_FLOAT))
+					: std::vector<float>();
 				valuesReadMilliseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - componentReadStart).count()), std::memory_order_relaxed);
 				if (valueCount > 0)
+				{
 					hdf5ReadCalls.fetch_add(1, std::memory_order_relaxed);
-				if (valueCount > 0)
 					valuesReadCalls.fetch_add(1, std::memory_order_relaxed);
+				}
 				hdf5ReadMilliseconds.fetch_add(static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - readStart).count()), std::memory_order_relaxed);
 				sourceProgress = static_cast<float>(lastTileRow) / static_cast<float>(staging->tileRows);
 				const auto encodedProgress = static_cast<float>(completedTileCount) / static_cast<float>(tileCount);
@@ -1686,8 +2179,8 @@ namespace H5AD
 						auto& workerBuckets = entriesByWorkerAndColumn[workerIndex];
 						for (auto row = firstRow; row < lastRow; ++row)
 						{
-							const auto begin = indptr[static_cast<std::size_t>(row)] - indptr.front();
-							const auto end = indptr[static_cast<std::size_t>(row + 1)] - indptr.front();
+							const auto begin = indptr[static_cast<std::size_t>(row)];
+							const auto end = indptr[static_cast<std::size_t>(row + 1)];
 							for (auto index = begin; index < end; ++index)
 							{
 								auto& column = indices[static_cast<std::size_t>(index)];
@@ -1906,7 +2399,7 @@ namespace H5AD
 			const auto& configuration = loaderInfo._tiledStorageConfiguration;
 			const auto elementType = getTiledElementType(dataSet.getDataType(), storageType);
 			auto* benchmark = loaderInfo._importBenchmark ? &loaderInfo._importBenchmark->sparseStaging : nullptr;
-			const auto staging = stageSparseData(dataSet, indicesSet, indptrSet, rowCount, columnCount, sourceColumnCount, selectedDimensions, loaderInfo._stagingDirectory, elementType, configuration, loaderInfo._bucketingThreadCount, loaderInfo._stagingThreadCount, loaderInfo._rowChunkTileFactor, progress, loaderInfo._zstdCompressionLevel, benchmark);
+			const auto staging = stageSparseData(dataSet, indicesSet, indptrSet, rowCount, columnCount, sourceColumnCount, selectedDimensions, loaderInfo._stagingDirectory, elementType, configuration, loaderInfo._bucketingThreadCount, loaderInfo._stagingThreadCount, loaderInfo._rowChunkTileFactor, progress, loaderInfo._zstdCompressionLevel, benchmark, loaderInfo._observationRowOrder);
 			const auto backendStart = std::chrono::steady_clock::now();
 			auto backend = createStagedTiledBackend(rowCount, columnCount, elementType, configuration, staging);
 			if (benchmark)
@@ -1970,7 +2463,7 @@ namespace H5AD
 
 			const auto storedEntryCount = static_cast<std::uint64_t>(dataSpace.getSimpleExtentNpoints());
 			const auto compressedSize   = columnCompressed ? sourceColumns : rows;
-			if (compressedSize >= std::numeric_limits<std::uint64_t>::max() || compressedSize + 1 > std::numeric_limits<std::size_t>::max() || compressedSize + 1 > std::numeric_limits<hssize_t>::max() || storedEntryCount > std::numeric_limits<std::size_t>::max() ||
+			if (compressedSize >= std::numeric_limits<std::uint64_t>::max() || compressedSize + 1 > std::numeric_limits<std::size_t>::max() || compressedSize + 1 > static_cast<std::uint64_t>(std::numeric_limits<hssize_t>::max()) || storedEntryCount > std::numeric_limits<std::size_t>::max() ||
 				indptrSpace.getSimpleExtentNpoints() != static_cast<hssize_t>(compressedSize + 1))
 				return false;
 			const auto elementType = getTiledElementType(dataSet.getDataType(), loaderInfo._storageType);
@@ -2059,6 +2552,45 @@ namespace H5AD
 				columns = loaderInfo._selectedDimensionIndices.size();
 			}
 
+			if (!loaderInfo._observationRowOrder.empty())
+			{
+				if (columnCompressed)
+				{
+					for (auto& sourceRow : rowIndices)
+					{
+					if (sourceRow >= loaderInfo._sourceToObservationRow.size())
+						throw std::out_of_range("Sparse CSC H5AD row index exceeds the observation count");
+					sourceRow = loaderInfo._sourceToObservationRow[static_cast<std::size_t>(sourceRow)];
+					}
+				}
+				else
+				{
+					std::vector<std::uint64_t> orderedPointers(rows + 1, 0);
+					std::vector<std::uint64_t> orderedIndices;
+					std::vector<std::uint8_t> orderedValues;
+					orderedIndices.reserve(columnIndices.size());
+					orderedValues.reserve(rowValues.size());
+					for (std::uint64_t destinationRow = 0; destinationRow < rows; ++destinationRow)
+					{
+						const auto sourceRow = loaderInfo._observationRowOrder.at(static_cast<std::size_t>(destinationRow));
+						const auto first = rowPointers.at(static_cast<std::size_t>(sourceRow));
+						const auto last = rowPointers.at(static_cast<std::size_t>(sourceRow + 1));
+						if (last < first)
+							throw std::runtime_error("Sparse CSR H5AD row pointers are not monotonic");
+						for (auto entry = first; entry < last; ++entry)
+						{
+							orderedIndices.push_back(columnIndices.at(static_cast<std::size_t>(entry)));
+							const auto valueOffset = static_cast<std::size_t>(entry) * elementSize;
+							orderedValues.insert(orderedValues.end(), rowValues.begin() + valueOffset, rowValues.begin() + valueOffset + elementSize);
+						}
+						orderedPointers[static_cast<std::size_t>(destinationRow + 1)] = orderedIndices.size();
+					}
+					rowPointers = std::move(orderedPointers);
+					columnIndices = std::move(orderedIndices);
+					rowValues = std::move(orderedValues);
+				}
+			}
+
 			const auto needRows = storeRows && columnCompressed;
 			const auto needColumns = storeColumns && !columnCompressed;
 			if (needRows || needColumns)
@@ -2137,7 +2669,7 @@ namespace H5AD
 			const auto& selectedColumns = loaderInfo._selectedDimensionIndices;
 			const auto totalColumns = selectedColumns.empty() ? sourceColumns : static_cast<std::uint64_t>(selectedColumns.size());
 			auto effectiveSelection = selectedColumns.size() < sourceColumns ? selectedColumns : std::vector<std::int32_t>{};
-			const auto staging = stageDenseData(sourceDataset, elementType, totalRows, sourceColumns, loaderInfo._stagingDirectory, configuration, progress, loaderInfo._importBenchmark ? &loaderInfo._importBenchmark->denseStaging : nullptr, loaderInfo._zstdCompressionLevel, effectiveSelection);
+			const auto staging = stageDenseData(sourceDataset, elementType, totalRows, sourceColumns, loaderInfo._stagingDirectory, configuration, progress, loaderInfo._importBenchmark ? &loaderInfo._importBenchmark->denseStaging : nullptr, loaderInfo._zstdCompressionLevel, effectiveSelection, loaderInfo._observationRowOrder);
 			loaderInfo._pointsDataset->initializeStorageBackend(createStagedTiledBackend(totalRows, totalColumns, elementType, configuration, staging));
 			if (!selectedColumns.empty() && selectedColumns.size() < loaderInfo._originalDimensionNames.size())
 			{
@@ -2392,8 +2924,9 @@ namespace H5AD
 				{
 					mdd.size = mdd_float.size;
 					mdd.data.resize(mdd_float.data.size());
+					const auto valueCount = static_cast<std::ptrdiff_t>(mdd.data.size());
 					#pragma omp parallel for
-					for (std::ptrdiff_t i = 0; i < mdd.data.size(); ++i)
+					for (std::ptrdiff_t i = 0; i < valueCount; ++i)
 						mdd.data[i] = mdd_float.data[i];
 					if (progress)
 						progress(0.85f, QStringLiteral("Converting dense HDF5 matrix"));
@@ -2518,41 +3051,48 @@ namespace H5AD
 			
 			loaderInfo._pointsDataset->setDataElementType<T>(); // not sure this is needed since we move data below but it shouldn't hurt either
 			std::vector<QString> dimensionNames = loaderInfo._originalDimensionNames;
-			if (!loaderInfo._selectedDimensionIndices.empty() && loaderInfo._selectedDimensionIndices.size() < mdd.size[1])
+			const auto sourceColumns = mdd.size[1];
+			const auto restrictColumns = !loaderInfo._selectedDimensionIndices.empty() && loaderInfo._selectedDimensionIndices.size() < sourceColumns;
+			if (restrictColumns || !loaderInfo._observationRowOrder.empty())
 			{
-				const auto sourceColumns = mdd.size[1];
-				const auto selectedColumns = loaderInfo._selectedDimensionIndices.size();
 				const auto rows = static_cast<std::uint64_t>(mdd.size[0]);
-				constexpr std::uint64_t targetChunkBytes = 16ull * 1024ull * 1024ull;
-				const auto rowsPerChunk = std::max<std::uint64_t>(1, targetChunkBytes / sizeof(T) / selectedColumns);
-				std::vector<T> selectedData;
-				selectedData.reserve(static_cast<std::size_t>(rows * selectedColumns));
-				for (std::uint64_t rowOffset = 0; rowOffset < rows;)
+				if (restrictColumns)
 				{
-					const auto rowsInChunk = std::min<std::uint64_t>(rowsPerChunk, rows - rowOffset);
-					const auto destinationOffset = static_cast<std::size_t>(rowOffset * selectedColumns);
-					const auto chunkElementCount = static_cast<std::size_t>(rowsInChunk * selectedColumns);
-					selectedData.resize(destinationOffset + chunkElementCount);
-					for (std::uint64_t row = rowOffset; row < rowOffset + rowsInChunk; ++row)
+					const auto outputColumns = loaderInfo._selectedDimensionIndices.size();
+					constexpr std::uint64_t targetChunkBytes = 16ull * 1024ull * 1024ull;
+					const auto rowsPerChunk = std::max<std::uint64_t>(1, targetChunkBytes / sizeof(T) / outputColumns);
+					std::vector<T> selectedData;
+					selectedData.reserve(static_cast<std::size_t>(rows * outputColumns));
+					for (std::uint64_t rowOffset = 0; rowOffset < rows;)
 					{
-						for (std::size_t column = 0; column < selectedColumns; ++column)
+						const auto rowsInChunk = std::min<std::uint64_t>(rowsPerChunk, rows - rowOffset);
+						const auto destinationOffset = static_cast<std::size_t>(rowOffset * outputColumns);
+						const auto chunkElementCount = static_cast<std::size_t>(rowsInChunk * outputColumns);
+						selectedData.resize(destinationOffset + chunkElementCount);
+						for (std::uint64_t destinationRow = rowOffset; destinationRow < rowOffset + rowsInChunk; ++destinationRow)
 						{
-							const auto sourceColumn = loaderInfo._selectedDimensionIndices[column];
-							if (sourceColumn < 0 || static_cast<std::size_t>(sourceColumn) >= sourceColumns)
-								throw std::out_of_range("Selected H5AD dimension index is out of range");
-							selectedData[static_cast<std::size_t>(row * selectedColumns + column)] = mdd.data[static_cast<std::size_t>(row * sourceColumns + static_cast<std::size_t>(sourceColumn))];
+							const auto sourceRow = loaderInfo._observationRowOrder.empty() ? destinationRow : loaderInfo._observationRowOrder.at(static_cast<std::size_t>(destinationRow));
+							for (std::size_t destinationColumn = 0; destinationColumn < outputColumns; ++destinationColumn)
+							{
+								const auto sourceColumn = loaderInfo._selectedDimensionIndices[destinationColumn];
+								if (sourceColumn < 0 || static_cast<std::size_t>(sourceColumn) >= sourceColumns)
+									throw std::out_of_range("Selected H5AD dimension index is out of range");
+								selectedData[static_cast<std::size_t>(destinationRow * outputColumns + destinationColumn)] = mdd.data[static_cast<std::size_t>(sourceRow * sourceColumns + static_cast<std::size_t>(sourceColumn))];
+							}
 						}
+						if (progress)
+							progress(selectionProgressStart + static_cast<float>(0.12 * static_cast<double>(rowOffset + rowsInChunk) / static_cast<double>(rows)), QStringLiteral("Applying selected dimensions"));
+						rowOffset += rowsInChunk;
 					}
-					if (progress)
-						progress(selectionProgressStart + static_cast<float>(0.12 * static_cast<double>(rowOffset + rowsInChunk) / static_cast<double>(rows)), QStringLiteral("Applying selected dimensions"));
-					rowOffset += rowsInChunk;
+					mdd.data = std::move(selectedData);
+					mdd.size[1] = outputColumns;
+					dimensionNames.clear();
+					dimensionNames.reserve(outputColumns);
+					for (const auto sourceColumn : loaderInfo._selectedDimensionIndices)
+						dimensionNames.push_back(loaderInfo._originalDimensionNames[static_cast<std::size_t>(sourceColumn)]);
 				}
-				mdd.data = std::move(selectedData);
-				mdd.size[1] = selectedColumns;
-				dimensionNames.clear();
-				dimensionNames.reserve(selectedColumns);
-				for (const auto sourceColumn : loaderInfo._selectedDimensionIndices)
-					dimensionNames.push_back(loaderInfo._originalDimensionNames[static_cast<std::size_t>(sourceColumn)]);
+				else
+					reorderObservationRows(mdd.data, rows, sourceColumns, loaderInfo._observationRowOrder);
 			}
 			loaderInfo._pointsDataset->setData(std::move(mdd.data), mdd.size[1]);
 			loaderInfo._pointsDataset->setDimensionNames(dimensionNames);
@@ -2630,8 +3170,9 @@ namespace H5AD
 			std::vector<float> float_data;
 			result &= readVectorWithProgress(group, "data", float_data, progress, 0.0f, 0.45f);
 			data.resize(float_data.size());
+			const auto valueCount = static_cast<std::ptrdiff_t>(data.size());
 			#pragma omp parallel for
-			for (std::ptrdiff_t i = 0; i < data.size(); ++i)
+			for (std::ptrdiff_t i = 0; i < valueCount; ++i)
 				data[i] = float_data[i];
 			if (progress)
 				progress(0.5f, QStringLiteral("Converting sparse HDF5 values"));
@@ -2704,8 +3245,9 @@ namespace H5AD
 			if (allow_lossy_storage)
 			{
 				bf16data.resize(data.size());
+				const auto valueCount = static_cast<std::ptrdiff_t>(data.size());
 				#pragma omp parallel for
-				for (std::ptrdiff_t i = 0; i < data.size(); ++i)
+				for (std::ptrdiff_t i = 0; i < valueCount; ++i)
 					bf16data[i] = data[i];
 				data.clear();
 				if (progress)
@@ -2775,6 +3317,13 @@ namespace H5AD
 
 
 
+		if (result && !datasetInfo._observationRowOrder.empty())
+		{
+			if (data.empty() && !bf16data.empty())
+				reorderSparseCsrRows(indices, indptr, bf16data, datasetInfo._observationRowOrder);
+			else
+				reorderSparseCsrRows(indices, indptr, data, datasetInfo._observationRowOrder);
+		}
 
 		if (result)
 		{
@@ -2958,11 +3507,78 @@ namespace H5AD
 			return loadSuccess;
 
 		std::uint64_t xsize = indptr.size() > 0 ? indptr.size() - 1 : 0;
+		const auto isObservationPairMatrix = isObservationPairMatrixName(QString::fromLocal8Bit(h5groupName.c_str()));
 
 		if(xsize != loaderInfo._pointsDataset->getNumPoints())
 			return loadSuccess;
 
-		std::uint64_t ysize = indices.visit<std::uint64_t>([](auto& vec) { return *std::max_element(vec.cbegin(), vec.cend()); }) + 1;
+		std::uint64_t ysize = indices.size() > 0 ? indices.visit<std::uint64_t>([](auto& vec) { return static_cast<std::uint64_t>(*std::max_element(vec.cbegin(), vec.cend())); }) + 1 : 0;
+		if (group.attrExists("shape"))
+		{
+			const auto shapeAttribute = group.openAttribute("shape");
+			const auto shapeSpace = shapeAttribute.getSpace();
+			if (shapeSpace.getSimpleExtentNdims() == 1 && shapeSpace.getSimpleExtentNpoints() == 2)
+			{
+				hsize_t shape[2] = {};
+				shapeAttribute.read(H5::PredType::NATIVE_HSIZE, shape);
+				ysize = static_cast<std::uint64_t>(shape[1]);
+			}
+		}
+		if (!loaderInfo._observationRowOrder.empty())
+		{
+			const auto sourceRowOffsets = indptr.getVectorAs<std::uint64_t>();
+			std::vector<std::uint64_t> orderedEntryPositions;
+			std::vector<std::uint64_t> orderedRowOffsets(static_cast<std::size_t>(xsize) + 1, 0);
+			orderedEntryPositions.reserve(indices.size());
+			for (std::uint64_t destinationRow = 0; destinationRow < xsize; ++destinationRow)
+			{
+				const auto sourceRow = loaderInfo._observationRowOrder.at(static_cast<std::size_t>(destinationRow));
+				if (sourceRow >= xsize || sourceRow + 1 >= sourceRowOffsets.size())
+					throw std::out_of_range("Sparse observation row order contains an invalid source row");
+				const auto first = sourceRowOffsets[static_cast<std::size_t>(sourceRow)];
+				const auto last = sourceRowOffsets[static_cast<std::size_t>(sourceRow + 1)];
+				if (last < first || last > data.size() || last > indices.size())
+					throw std::runtime_error("Sparse observation metadata has invalid row pointers");
+				for (auto entry = first; entry < last; ++entry)
+					orderedEntryPositions.push_back(entry);
+				orderedRowOffsets[static_cast<std::size_t>(destinationRow + 1)] = orderedEntryPositions.size();
+			}
+
+			data.visit([&orderedEntryPositions](auto& dataValues) {
+				using Value = typename std::decay_t<decltype(dataValues)>::value_type;
+				std::vector<Value> orderedData;
+				orderedData.reserve(orderedEntryPositions.size());
+				for (const auto entry : orderedEntryPositions)
+					orderedData.push_back(std::move(dataValues.at(static_cast<std::size_t>(entry))));
+				dataValues = std::move(orderedData);
+			});
+			indices.visit([&loaderInfo, &orderedEntryPositions, isObservationPairMatrix, xsize, ysize](auto& columnIndices) {
+				using Index = typename std::decay_t<decltype(columnIndices)>::value_type;
+				std::vector<Index> orderedColumns;
+				orderedColumns.reserve(orderedEntryPositions.size());
+				for (const auto entry : orderedEntryPositions)
+				{
+					auto column = columnIndices.at(static_cast<std::size_t>(entry));
+					if (isObservationPairMatrix && ysize == xsize)
+					{
+						const auto sourceColumn = static_cast<std::size_t>(column);
+						if (sourceColumn >= loaderInfo._sourceToObservationRow.size())
+							throw std::out_of_range("Sparse observation-pair column index is out of range");
+						column = static_cast<Index>(loaderInfo._sourceToObservationRow[sourceColumn]);
+					}
+					orderedColumns.push_back(column);
+				}
+				columnIndices = std::move(orderedColumns);
+			});
+			indptr.visit([&orderedRowOffsets](auto& rowOffsets) {
+				using Pointer = typename std::decay_t<decltype(rowOffsets)>::value_type;
+				std::vector<Pointer> convertedOffsets;
+				convertedOffsets.reserve(orderedRowOffsets.size());
+				for (const auto offset : orderedRowOffsets)
+					convertedOffsets.push_back(static_cast<Pointer>(offset));
+				rowOffsets = std::move(convertedOffsets);
+			});
+		}
 
 		// Data name
 		QString numericalDatasetName = QString(h5groupName.c_str()) /* + " (numerical)" */;
@@ -3121,7 +3737,9 @@ namespace H5AD
 					for (unsigned i = 0; i < values.size(); ++i)
 					{
 						std::int64_t value = values[i];
-						if (value < catValues.size())
+						if (value == -1)
+							result[QStringLiteral("NA")].push_back(i);
+						else if (value >= 0 && static_cast<std::size_t>(value) < catValues.size())
 							result[catValues[value]].push_back(i);
 						else
 						{
@@ -3143,6 +3761,31 @@ namespace H5AD
 	{
 		try
 		{
+			if (!loaderInfo._observationOrderBy.isEmpty())
+			{
+				if (progress)
+					progress(0.0f, QStringLiteral("Ordering observations by obs/%1").arg(loaderInfo._observationOrderBy));
+				const auto matrixRows = getH5ADObservationCount(*h5fILE);
+				loaderInfo._observationRowOrder = createObservationRowOrder(*h5fILE, loaderInfo._observationOrderBy, matrixRows);
+				if (loaderInfo._observationRowOrder.size() != matrixRows)
+					throw std::runtime_error("The selected obs category does not match the primary matrix rows");
+				loaderInfo._sourceToObservationRow.resize(loaderInfo._observationRowOrder.size());
+				bool identityOrder = true;
+				for (std::size_t destination = 0; destination < loaderInfo._observationRowOrder.size(); ++destination)
+				{
+					const auto source = loaderInfo._observationRowOrder[destination];
+					loaderInfo._sourceToObservationRow[static_cast<std::size_t>(source)] = destination;
+					identityOrder = identityOrder && source == destination;
+				}
+				if (identityOrder)
+				{
+					loaderInfo._observationRowOrder.clear();
+					loaderInfo._sourceToObservationRow.clear();
+				}
+				else if (progress)
+					progress(0.01f, QStringLiteral("Grouped observations by obs/%1").arg(loaderInfo._observationOrderBy));
+			}
+
 			auto nrOfObjects = h5fILE->getNumObjs();
 
 			std::size_t rows = 0;
@@ -3193,6 +3836,14 @@ namespace H5AD
 		}
 
 		// set sample names
+		if (!loaderInfo._observationRowOrder.empty() && loaderInfo._sampleNames.size() == loaderInfo._observationRowOrder.size())
+		{
+			QVariantList reorderedNames;
+			reorderedNames.reserve(static_cast<qsizetype>(loaderInfo._sampleNames.size()));
+			for (const auto sourceRow : loaderInfo._observationRowOrder)
+				reorderedNames.push_back(loaderInfo._sampleNames.at(static_cast<qsizetype>(sourceRow)));
+			loaderInfo._sampleNames = std::move(reorderedNames);
+		}
 		if(loaderInfo._pointsDataset->getNumPoints() == loaderInfo._sampleNames.size())
 			loaderInfo._pointsDataset->setProperty("Sample Names", loaderInfo._sampleNames);
 		// set dimension names if not already set
@@ -3233,30 +3884,32 @@ namespace H5AD
 						bool currentMetaDataIsNumerical = true; // we start assuming it's a numerical value
 						std::vector<numericMetaDataType> values;
 						values.reserve(loaderInfo._pointsDataset->getNumPoints());
-						for (std::size_t s = 0; s < nrOfSamples; ++s)
+						for (std::size_t destinationRow = 0; destinationRow < nrOfSamples; ++destinationRow)
 						{
-							QString item = component->second[s].toString();
+							const auto sourceRow = loaderInfo._observationRowOrder.empty() ? destinationRow : static_cast<std::size_t>(loaderInfo._observationRowOrder.at(destinationRow));
+							QString item = component->second[sourceRow].toString();
 							if (currentMetaDataIsNumerical)
 							{
 								if (H5Utils::is_number(item))
 								{
-									values.push_back(component->second[s].toFloat());
+									values.push_back(component->second[sourceRow].toFloat());
 								}
 								else
 								{
 									values.clear();
 									currentMetaDataIsNumerical = false;
 									// add former labels as caterogical as well.
-									for (std::size_t i = 0; i <= s; ++i)
+									for (std::size_t i = 0; i <= destinationRow; ++i)
 									{
-										QString value = component->second[i].toString();
-										indices[value].push_back(i);
+										const auto categorySourceRow = loaderInfo._observationRowOrder.empty() ? i : static_cast<std::size_t>(loaderInfo._observationRowOrder.at(i));
+										QString value = component->second[categorySourceRow].toString();
+										indices[value].push_back(static_cast<unsigned>(i));
 									}
 								}
 							}
 							else
 							{
-								indices[item].push_back(s);
+								indices[item].push_back(static_cast<unsigned>(destinationRow));
 							}
 						}
 						if (currentMetaDataIsNumerical)
@@ -3303,11 +3956,13 @@ namespace H5AD
 			const auto matrixRows = static_cast<std::uint64_t>(matrixShape[0]);
 			const auto matrixColumns = static_cast<std::uint64_t>(matrixShape[1]);
 			const auto baseName = QString::fromLocal8Bit(h5datasetName.c_str());
+			const auto isObservationPairMatrix = isObservationPairMatrixName(baseName) && matrixRows == loaderInfo._observationRowOrder.size() && matrixColumns == loaderInfo._observationRowOrder.size();
+			const auto columnOrder = isObservationPairMatrix ? loaderInfo._observationRowOrder : std::vector<std::uint64_t>{};
 
 			if (loaderInfo._metadataStorageBackendType == pointdata::storage::StorageBackendType::Tiled)
 			{
 				const auto elementType = getTiledElementType(dataset.getDataType(), loaderInfo._metadataStorageType);
-				auto staging = stageDenseData(dataset, elementType, matrixRows, matrixColumns, loaderInfo._metadataStagingDirectory, loaderInfo._metadataTiledStorageConfiguration, {}, nullptr, loaderInfo._zstdCompressionLevel);
+				auto staging = stageDenseData(dataset, elementType, matrixRows, matrixColumns, loaderInfo._metadataStagingDirectory, loaderInfo._metadataTiledStorageConfiguration, {}, nullptr, loaderInfo._zstdCompressionLevel, {}, loaderInfo._observationRowOrder, columnOrder);
 				auto tiledBackend = createStagedTiledBackend(matrixRows, matrixColumns, elementType, loaderInfo._metadataTiledStorageConfiguration, staging);
 				mv::Dataset<Points> numericalMetaDataset = mv::data().createDerivedDataset<Points>(baseName, loaderInfo._pointsDataset, {}, false);
 				numericalMetaDataset->initializeStorageBackend(std::move(tiledBackend));
@@ -3321,6 +3976,8 @@ namespace H5AD
 				H5Utils::MultiDimensionalData<numericMetaDataType> matrixData;
 				if (!H5Utils::read_multi_dimensional_data(dataset, matrixData))
 					return;
+				reorderObservationRows(matrixData.data, matrixRows, matrixColumns, loaderInfo._observationRowOrder);
+				reorderObservationColumns(matrixData.data, matrixRows, matrixColumns, columnOrder);
 				auto numericalMetaDataset = H5Utils::addNumericalMetaData(matrixData.data, dimensionNames, false, loaderInfo._pointsDataset, baseName, loaderInfo._metadataStorageType);
 				numericalMetaDataset->setProperty("Sample Names", loaderInfo._sampleNames);
 			}
@@ -3359,6 +4016,7 @@ namespace H5AD
 		std::map<QString, std::vector<unsigned>> codedCategories;
 		if (LoadCodedCategories(group, codedCategories))
 		{
+			reorderClusterIndices(codedCategories, loaderInfo._sourceToObservationRow);
 			std::size_t count = 0;
 			for (auto it = codedCategories.cbegin(); it != codedCategories.cend(); ++it)
 				count += it->second.size();
@@ -3531,9 +4189,12 @@ namespace H5AD
 										std::map<QString, std::vector<unsigned>> indices;
 										if (index.size() == loaderInfo._pointsDataset->getNumPoints())
 										{
-											for (unsigned i = 0; i < index.size(); ++i)
+											for (unsigned destinationRow = 0; destinationRow < index.size(); ++destinationRow)
 											{
-												indices[labels[index[i]]].push_back((i));
+												const auto sourceRow = loaderInfo._observationRowOrder.empty() ? destinationRow : static_cast<unsigned>(loaderInfo._observationRowOrder.at(destinationRow));
+												if (index[sourceRow] >= labels.size())
+													continue;
+												indices[labels[index[sourceRow]]].push_back(destinationRow);
 											}
 											for (auto indices_iterator = indices.begin(); indices_iterator != indices.end(); ++indices_iterator)
 											{
@@ -3681,6 +4342,7 @@ namespace H5AD
 										// 1 dimensional
 										if (values.size() == loaderInfo._pointsDataset->getNumPoints())
 										{
+											reorderObservationRows(values, values.size(), 1, loaderInfo._observationRowOrder);
 											numericalMetaData.insert(numericalMetaData.end(), values.cbegin(), values.cend());
 											numericalMetaDataDimensionNames.push_back(dataSet.getObjName().c_str());
 										}
@@ -3696,6 +4358,10 @@ namespace H5AD
 											{
 												if (mdd.size[0] == loaderInfo._pointsDataset->getNumPoints() && mdd.size[1] > 0)
 												{
+													reorderObservationRows(mdd.data, mdd.size[0], mdd.size[1], loaderInfo._observationRowOrder);
+													const auto pairwiseMatrix = isObservationPairMatrixName(QString::fromStdString(h5GroupName)) && mdd.size[1] == loaderInfo._observationRowOrder.size();
+													if (pairwiseMatrix)
+														reorderObservationColumns(mdd.data, mdd.size[0], mdd.size[1], loaderInfo._observationRowOrder);
 
 													QString baseString = dataSet.getObjName().c_str();
 													std::vector<QString> dimensionNames(mdd.size[1]);
@@ -3710,7 +4376,8 @@ namespace H5AD
 														const auto rows = static_cast<std::uint64_t>(mdd.size[0]);
 														const auto columns = static_cast<std::uint64_t>(mdd.size[1]);
 														const auto elementType = getTiledElementType(dataSet.getDataType(), loaderInfo._metadataStorageType);
-										auto staging = stageDenseData(dataSet, elementType, rows, columns, loaderInfo._metadataStagingDirectory, loaderInfo._metadataTiledStorageConfiguration, {}, nullptr, loaderInfo._zstdCompressionLevel);
+														const auto columnOrder = pairwiseMatrix ? loaderInfo._observationRowOrder : std::vector<std::uint64_t>{};
+														auto staging = stageDenseData(dataSet, elementType, rows, columns, loaderInfo._metadataStagingDirectory, loaderInfo._metadataTiledStorageConfiguration, {}, nullptr, loaderInfo._zstdCompressionLevel, {}, loaderInfo._observationRowOrder, columnOrder);
 														numericalMetaDataset->initializeStorageBackend(createStagedTiledBackend(rows, columns, elementType, loaderInfo._metadataTiledStorageConfiguration, staging));
 													}
 												}
@@ -3737,9 +4404,10 @@ namespace H5AD
 									H5Utils::read_vector_string(dataSet, items);
 									if (items.size() == loaderInfo._pointsDataset->getNumPoints())
 									{
-										for (unsigned i = 0; i < items.size(); ++i)
+										for (unsigned destinationRow = 0; destinationRow < items.size(); ++destinationRow)
 										{
-											indices[items[i]].push_back(i);
+											const auto sourceRow = loaderInfo._observationRowOrder.empty() ? destinationRow : static_cast<unsigned>(loaderInfo._observationRowOrder.at(destinationRow));
+											indices[items[sourceRow]].push_back(destinationRow);
 										}
 										if (shouldLoadClusterSet(loaderInfo, dataSet.getObjName()))
 											H5Utils::addClusterMetaData(indices, dataSet.getObjName().c_str(), loaderInfo._pointsDataset);
@@ -3777,8 +4445,8 @@ namespace H5AD
 														auto& clusters = foundDataset->getDataset<Clusters>()->getClusters();
 														if (clusters.size() == items.size())
 														{
-															for (std::size_t i = 0; i < clusters.size(); ++i)
-																clusters[i].setColor(items[i]);
+										for (qsizetype clusterIndex = 0; clusterIndex < clusters.size(); ++clusterIndex)
+											clusters[clusterIndex].setColor(items.at(static_cast<std::size_t>(clusterIndex)));
 
 															events().notifyDatasetDataChanged(foundDataset->getDataset());
 														}

@@ -166,6 +166,7 @@ private:
     mv::gui::StringAction            _fileAction;               /**< Displays the selected H5AD file name. */
     mv::gui::StringAction            _matrixAction;             /**< Displays the dimensions of the H5AD X matrix. */
     mv::gui::StringAction            _datasetNameAction;        /**< Editable name assigned to the imported dataset. */
+    mv::gui::OptionAction            _observationOrderAction; /**< Optional obs categorical field used to order imported observations. */
     mv::gui::HorizontalGroupAction   _dimensionSelectionGroup; /**< Compact dimension count, selector, and file-rule controls. */
     mv::gui::StringAction            _dimensionSelectionStatusAction; /**< Current import selection size and available dimension count. */
     MoreLessIntegerAction            _moreLessDimensionsAction; /**< Filters visible dimensions by standard deviation. */

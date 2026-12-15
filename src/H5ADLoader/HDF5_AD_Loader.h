@@ -36,6 +36,7 @@ namespace mv
 struct H5ADImportOptions
 {
 	QString datasetName; /**< Name assigned to the imported point dataset. */
+	QString observationOrderBy; /**< Optional categorical obs field used to group matrix rows; empty keeps source order. */
 	std::vector<std::int32_t> selectedDimensionIndices; /**< Source X columns selected in the import dialog, in original order. */
 	QStringList optionalObjects; /**< Optional top-level metadata objects selected for import. */
 	QMap<QString, H5ADClusterSetInfo> availableClusterSets; /**< Categorical sets discovered in obs, keyed by import name. */
